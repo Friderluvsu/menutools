@@ -950,7 +950,7 @@ private final class ClosureMenuItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
-/// One tile for the three ways to keep the Mac up. Click: start Awake, or stop the mode that is
+/// One tile for the ways to keep the Mac up. Click: open the menu when idle, or stop the mode that is
 /// shown. Menu: Awake (screen on), Lid closed (pmset disablesleep, battery guard), Rest (screen
 /// off, Low Power, ends on input). Shown priority when several run: Lid, Rest, Awake.
 private struct StayAwakeToggle: View {
@@ -988,9 +988,9 @@ private struct StayAwakeToggle: View {
                 title: antiSleep.awakeOn ? antiSleep.statusText : "Awake",
                 icon: error == nil ? "cup.and.saucer" : "exclamationmark.triangle",
                 color: .orange, isActive: antiSleep.awakeOn,
-                help: error ?? (antiSleep.awakeOn ? "Awake on · click to stop" : "Keep awake · right-click: Lid, Rest"),
+                help: error ?? (antiSleep.awakeOn ? "Awake on · click to stop" : "Keep awake: Awake, while agents work, Lid closed, Rest"),
                 menu: menu,
-                action: { if antiSleep.awakeOn { antiSleep.deactivate() } else { openAwake() } })
+                action: { if antiSleep.awakeOn { antiSleep.deactivate() } else { QuickMenuItem.popUp(menu) } })
         }
     }
 
