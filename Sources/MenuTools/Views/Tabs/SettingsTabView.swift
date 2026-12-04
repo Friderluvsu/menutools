@@ -244,6 +244,7 @@ private struct SettingsSectionPage: View {
                 requirementsCard
             case .remote:
                 RemoteMouseSettingsCard(manager: appState.remoteMouse)
+                PhoneAlarmSettingsCard()
             }
         }
         .frame(maxWidth: .infinity, alignment: .top)
@@ -855,6 +856,62 @@ private struct AILimitsProvidersRow: View {
                     .padding(.leading, 4)
             }
         }
+    }
+}
+
+// MARK: - Phone alarm (Bark)
+
+/// Bark key for the "Alarm when done" ring on the iPhone. Stored in the Keychain; the field never
+/// shows a saved key back, only whether one is set.
+private struct PhoneAlarmSettingsCard: View {
+    @State private var draft = ""
+    @State private var configured = BarkNotifier.isConfigured
+    @State private var status: String?
+
+    var body: some View {
+        SettingsCard(title: "Phone Alarm", icon: "bell.badge", color: .secondary) {
+            SettingsRow(title: configured ? "Bark · set" : "Bark key") {
+                HStack(spacing: 6) {
+                    SecureField(configured ? "Replace" : "Key or link", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: 130)
+                        .onSubmit(save)
+                    Button("Save", action: save).disabled(draft.isEmpty)
+                    if configured {
+                        Button("Test") {
+                            status = "Ringing…"
+                            BarkNotifier.ring(title: "MenuTools", body: "Test alarm") { error in
+                                DispatchQueue.main.async { status = error ?? "Sent" }
+                            }
+                        }
+                        Button {
+                            BarkNotifier.save("")
+                            configured = false
+                            status = nil
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .help("Remove key")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if let status {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(status == "Sent" || status == "Ringing…" ? Color.secondary : Color.red)
+            }
+        }
+    }
+
+    private func save() {
+        guard !draft.isEmpty else { return }
+        BarkNotifier.save(draft)
+        draft = ""
+        configured = BarkNotifier.isConfigured
+        status = configured ? nil : "Not a Bark key or link"
     }
 }
 

@@ -605,7 +605,7 @@ private struct DashboardView: View {
             VStack(spacing: MacToolsTheme.sectionSpacing) {
                 HStack(spacing: MacToolsTheme.sectionSpacing) {
                     StayAwakeToggle(
-                        antiSleep: appState.antiSleep, restMode: appState.restMode,
+                        antiSleep: appState.antiSleep, restMode: appState.restMode, afterDone: appState.afterDone,
                         openAwake: { openAntiSleepPicker(.awake) }, openLid: { openAntiSleepPicker(.lid) })
                     LowPowerToggle(battery: appState.battery)
                     VPNToggle(network: appState.network, monitor: appState.systemMonitor)
@@ -956,6 +956,7 @@ private final class ClosureMenuItem: NSMenuItem {
 private struct StayAwakeToggle: View {
     @ObservedObject var antiSleep: AntiSleepManager
     @ObservedObject var restMode: RestModeManager
+    @ObservedObject var afterDone: AfterDoneManager
     let openAwake: () -> Void
     let openLid: () -> Void
 
@@ -976,6 +977,12 @@ private struct StayAwakeToggle: View {
                 title: "Resting", icon: "moon.stars", color: .teal, isActive: true,
                 help: "Rest on · click to end", menu: menu,
                 action: { restMode.stop(wakeDisplay: true) })
+        } else if afterDone.awakeArmed && !antiSleep.awakeOn {
+            QuickToggle(
+                title: "Till done", icon: "cup.and.saucer", color: .orange,
+                isActive: true,
+                help: "Awake while agents work (\(afterDone.busyText ?? "finishing")) · click to stop", menu: menu,
+                action: { afterDone.setAwake(false) })
         } else {
             QuickToggle(
                 title: antiSleep.awakeOn ? antiSleep.statusText : "Awake",
@@ -999,6 +1006,7 @@ private struct StayAwakeToggle: View {
             QuickMenuItem(title: "Awake", checked: antiSleep.awakeOn) {
                 if antiSleep.awakeOn { antiSleep.deactivate() } else { openAwake() }
             },
+            QuickMenuItem(title: "While agents work", checked: afterDone.awakeArmed) { afterDone.toggleAwake() },
             QuickMenuItem(title: "Lid closed", checked: antiSleep.lidOn) {
                 if antiSleep.lidOn { antiSleep.deactivateLid() } else { openLid() }
             },

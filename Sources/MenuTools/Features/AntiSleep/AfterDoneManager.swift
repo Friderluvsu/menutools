@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.pwr_mgt
 import UserNotifications
 
 /// Two one-shot switches for leaving agents to finish: **Sleep when done** ends Awake and Closed-lid
@@ -14,6 +15,10 @@ final class AfterDoneManager: ObservableObject {
     /// Armed switches. Each turns itself off after it has acted.
     @Published private(set) var sleepArmed = false
     @Published private(set) var wakeArmed = false
+    /// **While agents work**: no idle sleep until every session is done (held `sleepSettle`), then the
+    /// Mac goes back to its normal idle sleep. Nothing is forced, unlike Sleep when done.
+    @Published private(set) var awakeArmed = false
+    private var awakeAssertion: IOPMAssertionID = 0
     /// True while the alarm rings. Stopped by a click on the tile, the panel opening, local input,
     /// the phone, or after `alarmLimit`.
     @Published private(set) var alarmOn = false
@@ -63,6 +68,22 @@ final class AfterDoneManager: ObservableObject {
         }
     }
 
+    func toggleAwake() { setAwake(!awakeArmed) }
+
+    func setAwake(_ on: Bool) {
+        guard awakeArmed != on else { return }
+        awakeArmed = on
+        if on, !previewMode, awakeAssertion == 0 {
+            IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "MenuTools: awake while agents work" as CFString, &awakeAssertion)
+        } else if !on, awakeAssertion != 0 {
+            IOPMAssertionRelease(awakeAssertion)
+            awakeAssertion = 0
+        }
+        armedChanged()
+    }
+
     func setSleep(_ on: Bool) {
         guard sleepArmed != on else { return }
         sleepArmed = on
@@ -82,7 +103,7 @@ final class AfterDoneManager: ObservableObject {
     }
 
     private func armedChanged() {
-        if sleepArmed || wakeArmed {
+        if sleepArmed || wakeArmed || awakeArmed {
             // A 1 s tick is enough: the managers refresh every 2 s and the countdowns pass on their own.
             // Arming the second switch keeps the running "done" clock.
             guard tick == nil else {
@@ -145,7 +166,7 @@ final class AfterDoneManager: ObservableObject {
     }
 
     private func evaluate() {
-        guard sleepArmed || wakeArmed, !sleeping else { return }
+        guard sleepArmed || wakeArmed || awakeArmed, !sleeping else { return }
         let now = Date()
         let rows = rows(now: now)
         var running = 0
@@ -199,6 +220,9 @@ final class AfterDoneManager: ObservableObject {
             // Only tear down when nothing stays armed: `armedChanged` would restart sleep's clock.
             if !sleepArmed { armedChanged() }
         }
+        if awakeArmed, done, held >= Self.sleepSettle {
+            setAwake(false)  // releases the assertion; idle sleep takes over as usual
+        }
         // The alarm first: a sleeping Mac could not answer the phone's stop request.
         if sleepArmed, done, sleepWait <= 0, !alarmOn {
             sleepArmed = false
@@ -235,6 +259,9 @@ final class AfterDoneManager: ObservableObject {
         alarmOn = true
         alarmSince = Date()
         notify(stuck: stuck)
+        if BarkNotifier.isConfigured {
+            BarkNotifier.ring(title: "Agents done", body: stuck > 0 ? "\(stuck) waiting for input" : "Nothing is running")
+        }
         // Rest mode keeps the Mac silent; the phone still rings through the link.
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: Self.alarmInterval, leeway: .milliseconds(100))
