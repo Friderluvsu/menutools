@@ -161,6 +161,33 @@ enum ProcessLookup {
         return list.prefix(count).filter { $0 > 0 && matching($0) }
     }
 
+    /// True while `pid` (a Claude Code process) has a Bash tool command still running: Claude starts
+    /// each one as `zsh -c source …/shell-snapshots/snapshot-….sh && …`. With the main loop idle that
+    /// is a background task (`run_in_background`, a deploy script). MCP servers never look like this.
+    nonisolated static func hasClaudeShellChild(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        var children = [pid_t](repeating: 0, count: 64)
+        let bytes = proc_listchildpids(pid, &children, Int32(children.count * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return false }
+        for child in children.prefix(Int(bytes)) where child > 0 {
+            var name = [CChar](repeating: 0, count: 64)
+            guard proc_name(child, &name, UInt32(name.count)) > 0 else { continue }
+            guard ["zsh", "bash", "sh", "fish"].contains(String(cString: name)) else { continue }
+            if arguments(of: child)?.contains("/shell-snapshots/snapshot-") == true { return true }
+        }
+        return false
+    }
+
+    /// The process's argument area (`KERN_PROCARGS2`) as text, nil when unreadable.
+    nonisolated private static func arguments(of pid: pid_t) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(decoding: buffer.prefix(size).map { $0 == 0 ? 32 : $0 }, as: UTF8.self)
+    }
+
     /// Parent pid, or nil when the process is gone or is init.
     nonisolated static func parentPid(_ pid: pid_t) -> pid_t? {
         var info = kinfo_proc()

@@ -12,7 +12,8 @@ struct ClaudeSession: Identifiable, Equatable, Sendable {
     let status: String
     /// Why the main loop is paused, e.g. "input needed". Nil while it is generating.
     let waitingFor: String?
-    /// Unfinished `subagents/*.meta.json` under the transcript dir. Main can be idle then.
+    /// Unfinished `subagents/*.meta.json` under the transcript dir, or a Bash command (a background
+    /// task) still running under the process. Main can be idle then.
     let hasActiveWork: Bool
     let kind: String
     let entrypoint: String
@@ -299,7 +300,8 @@ private struct RawSession: Decodable {
             cwd: directory,
             status: status ?? "",
             waitingFor: waitingFor.flatMap { $0.isEmpty ? nil : $0 },
-            hasActiveWork: ClaudeSessionFiles.hasUnfinishedSubagent(sessionId: sessionId, cwd: directory),
+            hasActiveWork: ClaudeSessionFiles.hasUnfinishedSubagent(sessionId: sessionId, cwd: directory)
+                || ProcessLookup.hasClaudeShellChild(pid),
             kind: kind ?? "",
             entrypoint: entrypoint ?? "",
             version: version,
