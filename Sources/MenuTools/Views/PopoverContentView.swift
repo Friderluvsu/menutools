@@ -1076,6 +1076,9 @@ private struct WhenDoneToggle: View {
     private var help: String {
         if afterDone.alarmOn { return "Ringing · click to stop" }
         if afterDone.sleepWaitsForAway { return "Sessions done · sleeps after 60 s without keyboard or mouse" }
+        if afterDone.wakeArmed, !afterDone.sleepArmed, !afterDone.wakeSawWork {
+            return "Rings after the next session finishes · click to cancel"
+        }
         if afterDone.sleepArmed || afterDone.wakeArmed {
             return "Waiting for sessions (\(afterDone.busyText ?? "busy")) · click to cancel"
         }

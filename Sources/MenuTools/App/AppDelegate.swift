@@ -168,6 +168,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelOpenToken = 0
     /// Natural content height reported by SwiftUI; the panel fits it exactly (no scrolling).
     private var panelContentHeight: CGFloat = MacToolsTheme.popoverHeight
+    /// The last height SwiftUI reported, and how many reports so far. The presize below guesses a
+    /// page's height; when the layout reports nothing new, the content still has this height.
+    private var reportedPanelHeight: CGFloat = 0
+    private var panelHeightReports = 0
+    private var lastShownSessions = false
     /// Last measured height of the page each status item opens (true: Sessions). The hidden panel is
     /// sized to it before the layout, so a page switch lays the SwiftUI tree out once, not twice.
     private var requestedPageHeights: [Bool: CGFloat] = [:]
@@ -460,7 +465,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Re-fit the panel when the content grows or shrinks (converter tasks, settings, pickers), keeping its top edge.
     private func panelContentHeightChanged(_ height: CGFloat) {
-        guard height > 1, abs(height - panelContentHeight) >= 0.5 else { return }
+        guard height > 1 else { return }
+        reportedPanelHeight = height
+        panelHeightReports += 1
+        guard abs(height - panelContentHeight) >= 0.5 else { return }
         panelContentHeight = height
         guard panel?.isVisible == true else { return }
         // Same turn as the SwiftUI layout. Waiting a frame lets the new content draw
@@ -525,7 +533,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         anchoredPanelTop = nil
+        let reportsBefore = panelHeightReports
         PanelOpenDiagnose.measure("layout") { panel?.contentView?.layoutSubtreeIfNeeded() }
+        // No report during the layout: SwiftUI's height did not change since its last report (made
+        // while hidden, e.g. a session row appeared), so the presize guess must not stand.
+        // A page switch reports its new height anyway (maybe a turn later), so keep the guess then.
+        if panelHeightReports == reportsBefore, reportedPanelHeight > 1, lastShownSessions == sessions {
+            panelContentHeight = reportedPanelHeight
+        }
+        lastShownSessions = sessions
         if sessionsItem != nil { requestedPageHeights[sessions] = panelContentHeight }
         PanelOpenDiagnose.measure("position") { updatePanelPosition() }
         panelShownAt = ProcessInfo.processInfo.systemUptime

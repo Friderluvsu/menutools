@@ -29,6 +29,9 @@ final class AfterDoneManager: ObservableObject {
     /// so the tile says so instead of showing a frozen "60s".
     @Published private(set) var sleepWaitsForAway = false
     @Published private(set) var wakeCountdown: Int?
+    /// The alarm rings on a finish, so it waits until some session has been busy since it was armed.
+    /// Armed while everything is idle, it would ring 20 s later for nothing.
+    @Published private(set) var wakeSawWork = false
     /// What still holds things up, for the tiles: "2 running", "1 waiting".
     @Published private(set) var busyText: String?
 
@@ -93,6 +96,7 @@ final class AfterDoneManager: ObservableObject {
     func setWake(_ on: Bool) {
         guard wakeArmed != on else { return }
         wakeArmed = on
+        wakeSawWork = false
         if !on { stopAlarm() }
         armedChanged()
     }
@@ -186,6 +190,8 @@ final class AfterDoneManager: ObservableObject {
         waitingSince = waitingSince.filter { seen.contains($0.key) }
 
         let done = running == 0 && waiting == 0
+        if wakeArmed, !done, !wakeSawWork { wakeSawWork = true }
+        let wakeReady = wakeArmed && wakeSawWork
         if done {
             if doneSince == nil { doneSince = now }
         } else {
@@ -206,7 +212,7 @@ final class AfterDoneManager: ObservableObject {
         let idle = RestModeManager.secondsSinceLocalInput()
         let sleepWait = max(Self.sleepSettle - held, Self.sleepSettle - idle)
         let sleepLeft = done && sleepArmed ? max(0, Int(sleepWait.rounded(.up))) : nil
-        let wakeLeft = done && wakeArmed ? max(0, Int((Self.wakeSettle - held).rounded(.up))) : nil
+        let wakeLeft = done && wakeReady ? max(0, Int((Self.wakeSettle - held).rounded(.up))) : nil
         if sleepCountdown != sleepLeft { sleepCountdown = sleepLeft }
         // Input in the last 3 s, not the done hold, is what keeps the countdown up; once the
         // keyboard and mouse rest, the real countdown shows.
@@ -214,8 +220,9 @@ final class AfterDoneManager: ObservableObject {
         if sleepWaitsForAway != waitsForAway { sleepWaitsForAway = waitsForAway }
         if wakeCountdown != wakeLeft { wakeCountdown = wakeLeft }
 
-        if wakeArmed, done, held >= Self.wakeSettle {
+        if wakeReady, done, held >= Self.wakeSettle {
             wakeArmed = false
+            wakeSawWork = false
             startAlarm(stuck: stuck)
             // Only tear down when nothing stays armed: `armedChanged` would restart sleep's clock.
             if !sleepArmed { armedChanged() }
@@ -274,9 +281,11 @@ final class AfterDoneManager: ObservableObject {
 
     private func alarmTick() {
         guard alarmOn, let since = alarmSince else { return }
-        if Date().timeIntervalSince(since) >= Self.alarmLimit
-            || RestModeManager.secondsSinceLocalInput() < Self.alarmInterval
-        {
+        let now = Date()
+        // Only input after the alarm began stops it (with a 1 s grace): someone already moving the
+        // mouse when it fires must still hear it once, not have it cut before the first sound.
+        let lastInput = now.addingTimeInterval(-RestModeManager.secondsSinceLocalInput())
+        if now.timeIntervalSince(since) >= Self.alarmLimit || lastInput > since.addingTimeInterval(1) {
             stopAlarm()
             return
         }
