@@ -651,7 +651,7 @@ private struct MetricsCard: View {
                 }
                 HStack(spacing: 4) {
                     MetricButton(
-                        title: "TEMP", value: "\(Int(monitor.cpuTemperature.rounded()))°C", help: "Temperature"
+                        title: "TEMP", value: monitor.cpuTemperature > 0 ? "\(Int(monitor.cpuTemperature.rounded()))°C" : "—", help: "Temperature"
                     ) { openStat(.temperature) }
                     MetricButton(
                         title: "NET",
@@ -675,18 +675,21 @@ private struct MetricsCard: View {
         return "\(Int(usage.rounded()))%"
     }
 
-    /// Fan keeps one column. Disk uses the other two so the free-space figure fits.
+    /// Fan keeps one column. Disk uses the other two so the free-space figure fits. A fanless Mac
+    /// (`hasFans` is fixed at launch) has no fan tile: disk takes the full row instead of an empty cell.
     private var diskRow: some View {
         GeometryReader { proxy in
             let gap: CGFloat = 4
-            let third = max(0, (proxy.size.width - gap) / 3)
+            let third = max(0, (proxy.size.width - gap * 2) / 3)
             HStack(spacing: gap) {
-                FanTile(fanControl: fanControl, action: openFanPicker)
-                    .frame(width: third)
+                if fanControl.hasFans {
+                    FanTile(fanControl: fanControl, action: openFanPicker)
+                        .frame(width: third)
+                }
                 MetricButton(title: "DISK", value: diskText, help: diskHelp, tint: diskTint) {
                     openStat(.disk)
                 }
-                .frame(width: third * 2)
+                .frame(width: fanControl.hasFans ? third * 2 + gap : proxy.size.width)
             }
         }
         .frame(height: 24)

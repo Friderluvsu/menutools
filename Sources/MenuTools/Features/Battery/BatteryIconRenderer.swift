@@ -357,7 +357,7 @@ enum BatteryIconRenderer {
 
     /// Apple's continuous ("squircle") corner, as drawn by `UIBezierPath(roundedRect:cornerRadius:)`.
     /// The corner spans 1.52866 × radius per side; the radius is clamped so two corners fit the short side.
-    private static func continuousRoundedRect(_ rect: CGRect, radius: CGFloat) -> CGPath {
+    nonisolated static func continuousRoundedRect(_ rect: CGRect, radius: CGFloat) -> CGPath {
         let r = min(radius, min(rect.width, rect.height) / 2.0 / 1.52866483)
         let path = CGMutablePath()
         // One corner in a local frame where the corner sits at the origin and the edges run along +x and +y.

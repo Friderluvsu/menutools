@@ -61,8 +61,9 @@ enum CountLayout {
             }
         case .pills:
             // One wide pill split into equal pills with the same small gap between all of them.
+            // Same body as the Golden Gate battery beside it: 23x12pt, 4pt corners, centred at y 9.
             let width = style.contentSize.width
-            let height: CGFloat = 11
+            let height: CGFloat = 12
             let gap: CGFloat = 1.2
             let pill = (width - CGFloat(n - 1) * gap) / CGFloat(n)
             return marks.enumerated().map { index, mark in
@@ -166,9 +167,9 @@ enum CountLayout {
             return Quiet(path: ringPath, filled: false, lineWidth: 1.6)
         case .pills:
             let width = style.contentSize.width
-            let rect = CGRect(x: 0.7, y: 9 - 5.5 + 0.7, width: width - 1.4, height: 11 - 1.4)
+            let rect = CGRect(x: 0.65, y: 9 - 6 + 0.65, width: width - 1.3, height: 12 - 1.3)
             return Quiet(
-                path: CGPath(roundedRect: rect, cornerWidth: 4.8, cornerHeight: 4.8, transform: nil), filled: false,
+                path: BatteryIconRenderer.continuousRoundedRect(rect, radius: 3.4), filled: false,
                 lineWidth: 1.3)
         case .galaxy:
             var transform = CGAffineTransform(translationX: 9, y: 9).scaledBy(x: 6.4, y: 6.4)
@@ -226,8 +227,8 @@ enum CountLayout {
                 ctx.strokePath()
                 ctx.restoreGState()
             case .pill(let rect):
-                let radius = min(rect.width, rect.height) / 2
-                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                // Continuous corners, like the battery body.
+                ctx.addPath(BatteryIconRenderer.continuousRoundedRect(rect, radius: min(4, rect.width / 2, rect.height / 2)))
                 ctx.setFillColor(color)
                 ctx.fillPath()
             case .dot(let center, let size):

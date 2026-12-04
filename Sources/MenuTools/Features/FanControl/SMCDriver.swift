@@ -241,39 +241,78 @@ public final class SMCDriver: @unchecked Sendable {
     // MARK: - Temperature Helpers
     
     public func readTemperature(for group: ThermalSensorGroup) -> Double {
-        let keys: [String]
+        let keys = sensorKeys
+        let pick: [String]
         switch group {
-        case .cpuPerformance:
-            keys = ["Tp2a", "Tp2b", "Tp3a", "Tp3b", "Tp4a", "Tp4b", "Tp5a", "Tp5b", "Tp7a", "Tp7b", "Tp8a", "Tp8b", "Tp9a", "Tp9b", "TC0P", "TC0D", "TC1C"]
-        case .cpuEfficiency:
-            keys = ["Te0a", "Te0b", "Te0x", "Te0z", "Te3a", "Te3b", "Te3x", "Te3z"]
-        case .cpuAverage:
-            keys = ["Tc0a", "Tc7a", "Tc8a", "Tc9a", "Tcaa", "Tp2a", "Tp3a", "Te0a", "TC0P", "TC0D"]
-        case .cpuMax:
-            keys = ["Tc0a", "Tc7a", "Tc8a", "Tc9a", "Tcaa", "Tp2a", "Tp3a", "Tp4a", "Tp5a", "Tp7a", "Tp8a", "Tp9a", "Te0a", "Te3a", "TC0P", "TC0D", "TC1C", "TC2C", "TC3C", "TC4C"]
-        case .gpu:
-            keys = ["TG0D", "TG0P", "Tg05", "Tg0D", "Tg0P", "TG0B", "TG0T"]
-        case .socPackage:
-            keys = ["TCMb", "TCMz", "TH0T", "TH0x", "TH0B", "TSCD", "TMVR", "TPMP", "TPSP", "TIOP"]
+        case .cpuPerformance: pick = keys.performance.isEmpty ? keys.cpu : keys.performance
+        case .cpuEfficiency: pick = keys.efficiency.isEmpty ? keys.cpu : keys.efficiency
+        case .cpuAverage, .cpuMax: pick = keys.cpu
+        case .gpu: pick = keys.gpu.isEmpty ? keys.cpu : keys.gpu
+        case .socPackage: pick = keys.soc.isEmpty ? keys.cpu : keys.soc
         }
-        
-        var validTemps: [Double] = []
-        for key in keys {
-            if let temp = readSingleKeyTemperature(key) {
-                validTemps.append(temp)
-            }
-        }
-        
-        if !validTemps.isEmpty {
-            if group == .cpuMax {
-                return validTemps.max() ?? 45.0
-            }
-            return validTemps.reduce(0.0, +) / Double(validTemps.count)
-        }
-        
-        return readCPUTemperature()
+        let temps = pick.compactMap(readSingleKeyTemperature)
+        guard !temps.isEmpty else { return 0 }
+        if group == .cpuMax { return temps.max() ?? 0 }
+        return temps.reduce(0, +) / Double(temps.count)
     }
-    
+
+    /// Temperature keys this Mac publishes, sorted by part. Found once by walking the SMC key
+    /// table, so every chip (M1–M4, Intel) uses its own sensors instead of a guessed list.
+    struct SensorKeys {
+        var performance: [String] = []
+        var efficiency: [String] = []
+        var cpu: [String] = []
+        var gpu: [String] = []
+        var soc: [String] = []
+    }
+
+    private let sensorLock = NSLock()
+    private var cachedSensorKeys: SensorKeys?
+
+    var sensorKeys: SensorKeys {
+        sensorLock.lock()
+        defer { sensorLock.unlock() }
+        if let cachedSensorKeys { return cachedSensorKeys }
+        let found = discoverSensorKeys()
+        cachedSensorKeys = found
+        return found
+    }
+
+    private func keyName(at index: UInt32) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        var input = SMCParamStruct()
+        var output = SMCParamStruct()
+        input.data8 = 8  // SMC_CMD_READ_INDEX
+        input.data32 = index
+        guard smcCall(input: &input, output: &output) == kIOReturnSuccess, output.result == 0 else { return nil }
+        return stringFromFourCharCode(output.key)
+    }
+
+    private func discoverSensorKeys() -> SensorKeys {
+        var keys = SensorKeys()
+        let count = readKey("#KEY").map { $0.bytes.reduce(0) { ($0 << 8) | Int($1) } } ?? 0
+        for index in 0..<min(count, 4096) {
+            guard let key = keyName(at: UInt32(index)), key.hasPrefix("T"),
+                readSingleKeyTemperature(key) != nil
+            else { continue }
+            // Apple Silicon: Tp = performance cores, Te / Tf = efficiency cores (M1–M2) or
+            // core clusters (M3+), Tg = GPU. Intel: TC*C cores, TC0P/TC0D package, TG0* GPU.
+            if key.hasPrefix("Tp") || (key.hasPrefix("TC") && key.hasSuffix("C")) {
+                keys.performance.append(key)
+            } else if key.hasPrefix("Te") || key.hasPrefix("Tf") {
+                keys.efficiency.append(key)
+            } else if key.hasPrefix("Tg") || key.hasPrefix("TG0") {
+                keys.gpu.append(key)
+            } else if ["TC0P", "TC0D", "TCMb", "TCMz", "TSCD", "TPMP", "TPSP"].contains(key) {
+                keys.soc.append(key)
+            }
+        }
+        keys.cpu = keys.performance + keys.efficiency
+        if keys.cpu.isEmpty { keys.cpu = keys.soc }
+        return keys
+    }
+
     private func readSingleKeyTemperature(_ key: String) -> Double? {
         guard let res = readKey(key), !res.bytes.isEmpty else { return nil }
         if res.type.contains("flt") && res.bytes.count >= 4 {
@@ -292,41 +331,20 @@ public final class SMCDriver: @unchecked Sendable {
         return nil
     }
     
-    /// GPU diode average. Nil when this Mac publishes none of the GPU keys, so a CPU reading is not shown in its place.
+    /// GPU die average. Nil when this Mac publishes no GPU sensor, so a CPU reading is not shown in its place.
     public func readGPUTemperature() -> Double? {
-        let keys = ["TG0D", "TG0P", "Tg05", "Tg0D", "Tg0P", "TG0B", "TG0T", "Tg0a", "Tg1a"]
-        var valid: [Double] = []
-        for key in keys {
-            if let temp = readSingleKeyTemperature(key) { valid.append(temp) }
-        }
-        guard !valid.isEmpty else { return nil }
-        return valid.reduce(0, +) / Double(valid.count)
+        let temps = sensorKeys.gpu.compactMap(readSingleKeyTemperature)
+        guard !temps.isEmpty else { return nil }
+        return temps.reduce(0, +) / Double(temps.count)
     }
 
-    public func readCPUTemperature() -> Double {
-        let sensorKeys = [
-            "Tc0a", "Tc7a", "Tc8a", "Tc9a", "Tcaa",
-            "Tp2a", "Tp3a", "Tp4a", "Tp5a", "Tp7a", "Tp8a", "Tp9a",
-            "Te0a", "Te3a", "Th0a", "Th1a", "Th2a",
-            "TCMb", "TCMz", "TH0T", "TH0x", "TSCD",
-            "TC0P", "TC0D", "TC0E", "TC0F", "TC1C", "TC2C", "TC3C", "TC4C",
-            "Tp09", "Tp0T", "Tp01", "Tp05", "TG0D", "TG0P"
-        ]
-        
-        var validTemps: [Double] = []
-        for key in sensorKeys {
-            if let temp = readSingleKeyTemperature(key) {
-                validTemps.append(temp)
-            }
-        }
-        
-        if !validTemps.isEmpty {
-            return validTemps.reduce(0.0, +) / Double(validTemps.count)
-        }
-        
-        return 42.0
+    /// CPU core average. Nil when no sensor answers: never a made-up value.
+    public func readCPUTemperature() -> Double? {
+        let temps = sensorKeys.cpu.compactMap(readSingleKeyTemperature)
+        guard !temps.isEmpty else { return nil }
+        return temps.reduce(0, +) / Double(temps.count)
     }
-    
+
     // MARK: - Direct Write (Works when executing with root / helper)
     
     public func setFanSpeed(fanIndex: Int, targetRPM: Float) -> Bool {

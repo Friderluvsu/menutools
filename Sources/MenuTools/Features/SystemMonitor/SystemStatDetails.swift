@@ -593,6 +593,9 @@ enum StatSampler {
             lines.append("disk n/a")
         }
         let gpu = GPUSampler.read()
+        let sensors = SMCDriver.shared.sensorKeys
+        lines.append(
+            "sensors performance=\(sensors.performance.count) efficiency=\(sensors.efficiency.count) gpu=\(sensors.gpu.count) soc=\(sensors.soc.count) cpu=\(SMCDriver.shared.readCPUTemperature().map { String(format: "%.1fC", $0) } ?? "n/a")")
         let gpuTemp = SMCDriver.shared.readGPUTemperature()
         lines.append(
             String(

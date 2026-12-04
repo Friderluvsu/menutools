@@ -77,7 +77,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
         case .bars: return NSSize(width: 18, height: 18)
         case .pulse: return NSSize(width: 22, height: 18)
         case .lantern: return NSSize(width: 12, height: 18)
-        case .pills: return NSSize(width: 20, height: 18)
+        case .pills: return NSSize(width: 23, height: 18)
         case .timeline: return NSSize(width: 22, height: 18)
         case .meter: return NSSize(width: 8, height: 18)
         default: return NSSize(width: 18, height: 18)
