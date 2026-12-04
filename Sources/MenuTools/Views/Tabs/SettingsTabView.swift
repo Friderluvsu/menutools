@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 /// Settings is split into short pages so the panel always fits its content without scrolling.
@@ -7,6 +8,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case windows = "Windows"
     case messages = "Messages"
     case network = "Network"
+    case remote = "Remote"
 
     var id: String { rawValue }
 }
@@ -51,6 +53,8 @@ struct SettingsTabView: View {
             case .network:
                 spoofDPICard
                 requirementsCard
+            case .remote:
+                RemoteMouseSettingsCard(manager: appState.remoteMouse)
             }
         }
         .frame(maxWidth: .infinity)
@@ -499,6 +503,7 @@ struct SettingsTabView: View {
 
 private struct AILimitsSettingsCard: View {
     @ObservedObject var manager: AILimitsManager
+    @AppStorage(ClaudeLoginRenewer.enabledKey) private var claudeAutoRenew = true
 
     var body: some View {
         SettingsCard(title: "AI Limits", icon: "sparkles", color: .secondary) {
@@ -515,8 +520,94 @@ private struct AILimitsSettingsCard: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 }
+                if provider == .claude {
+                    // Expired login: a tiny headless `claude` call lets Claude Code refresh its own token.
+                    SettingsRow(title: "Auto-renew login", isSecondary: true) {
+                        Toggle("", isOn: $claudeAutoRenew)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!manager.enabledProviders.contains(.claude))
+                    }
+                    .padding(.leading, 12)
+                    .help("Runs one tiny claude request to refresh its login")
+                }
             }
         }
+    }
+}
+
+// MARK: - Remote Mouse
+
+private struct RemoteMouseSettingsCard: View {
+    @ObservedObject var manager: RemoteMouseManager
+    @State private var copied = false
+
+    var body: some View {
+        SettingsCard(title: "Phone Mouse", icon: "hand.point.up.left", color: .secondary) {
+            SettingsRow(title: "Enabled") {
+                Toggle("", isOn: $manager.isEnabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+
+            if !manager.canPostEvents {
+                Divider().opacity(0.35)
+                PermissionRow(title: "Accessibility", isGranted: false, action: manager.requestAccess)
+            }
+
+            if manager.isEnabled, let url = manager.url {
+                Divider().opacity(0.35)
+                HStack(alignment: .top, spacing: 10) {
+                    if let image = Self.qrImage(url) {
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 112, height: 112)
+                            .padding(5)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(manager.clientCount > 0 ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 7, height: 7)
+                            Text(manager.clientCount > 0 ? "\(manager.clientCount) connected" : "Scan with phone")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        Button(copied ? "Copied" : "Copy link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url, forType: .string)
+                            copied = true
+                        }
+                        Button("New link") { manager.regenerateToken() }
+                            .help("Old QR stops working")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Spacer(minLength: 0)
+                }
+            } else if manager.isStarting {
+                Text("Starting…").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+
+            if let error = manager.errorMessage {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { manager.refreshPermission() }
+    }
+
+    private static func qrImage(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 

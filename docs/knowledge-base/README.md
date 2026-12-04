@@ -7,6 +7,7 @@ Focused notes on how MenuTools works, written for maintainers and coding agents.
 | [ai-limits.md](ai-limits.md) | Claude Code, Codex and Antigravity usage sources: endpoints, headers, response fields, token locations, cache, stale and rollover, back-off, status strings. |
 | [battery-icons.md](battery-icons.md) | Menu bar battery renderers: Golden Gate geometry, bar and ring styles, colours, knocked-out digits, dark and light handling. |
 | [panel-and-drag.md](panel-and-drag.md) | The panel's interaction state machine: outside press, file drags, spring-loading on the status icon, focus, size. |
+| [remote-mouse.md](remote-mouse.md) | Phone touchpad: server, protocol, gestures, tunnel, security. |
 | [shelf.md](shelf.md) | Temporary drop shelf: drag detection, floating panel, drag-out, persistence, card. |
 | [window-controls.md](window-controls.md) | Green maximize and red quit: event tap, Accessibility requirement, fast path, animation design, quit timing. |
 | [performance.md](performance.md) | Timer and watcher inventory, measurement method, baseline and measurement history, open items. |

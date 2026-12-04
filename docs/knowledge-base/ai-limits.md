@@ -2,13 +2,13 @@
 
 Source: `Sources/MenuTools/Features/AILimits/` (`AILimitsManager`, `AIUsageFetchers`, `AILimitsCache`, `AILimitsModels`) and `Views/Components/AILimitsCard.swift`.
 
-Everything is read-only and needs no extra login. MenuTools never refreshes or writes a provider's token. All three endpoints are undocumented internal APIs, so every response field is optional.
+Everything is read-only and needs no extra login. MenuTools never refreshes or writes a provider's token itself; it may run the provider's own CLI, which refreshes its token. All three endpoints are undocumented internal APIs, so every response field is optional.
 
 ## Sources at a glance
 
 | Provider | Credentials read | Request | Fallback |
 |---|---|---|---|
-| Claude Code | Keychain item `Claude Code…credentials` (secret read via `/usr/bin/security`) or `$CLAUDE_CONFIG_DIR/.credentials.json` / `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` | none; expired token shows "Login expired" |
+| Claude Code | Keychain item `Claude Code…credentials` (secret read via `/usr/bin/security`) or `$CLAUDE_CONFIG_DIR/.credentials.json` / `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` | expired token → one headless `claude -p` call renews it |
 | Codex | `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (`tokens.access_token`, `tokens.account_id`) | `GET https://chatgpt.com/backend-api/wham/usage` | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (last 7 days) |
 | Antigravity | IDE language server (process arguments) or agy CLI token | local RPC, then `cloudcode-pa.googleapis.com` | agy CLI token; expired token → `agy -p /usage` |
 
@@ -19,6 +19,8 @@ Everything is read-only and needs no extra login. MenuTools never refreshes or w
 **Credential JSON.** `claudeAiOauth`: `accessToken`, `expiresAt` (epoch milliseconds), `subscriptionType`, `rateLimitTier`.
 
 **Expiry.** Expired means `expiresAt` is less than 30 s away. Then no request is sent and the result is `Login expired — run claude`. An `ExpiredGate` remembers the Keychain item modification stamps for 30 min, so repeated refreshes do not re-read the Keychain. The gate clears when Claude Code rewrites the item. It is skipped when a credentials file exists.
+
+**Auto-renew** (`ClaudeLoginRenewer`, Settings → AI Limits → Auto-renew login, key `AILimits.claudeAutoRenew`, on by default). When the result is `Login expired` (local expiry or HTTP 401), MenuTools runs `claude -p ok --model haiku --max-turns 1 --tools "" --system-prompt "Reply with OK." --strict-mcp-config --no-session-persistence --disable-slash-commands --setting-sources project --settings {"disableAllHooks":true} --output-format json` in the temp directory, with a clean environment (HOME, PATH, USER, LOGNAME, TMPDIR, CLAUDE_CONFIG_DIR, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Claude Code refreshes its OAuth token before the request and saves it to the Keychain. Cost: about 600 Haiku tokens, about 5 s. On `is_error == false` the gate is cleared and the usage request is retried once. At most one attempt per 15 min, so a dead refresh token does not cause repeated runs; then the Run button remains the fix. `claude` is looked up at `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. `claude auth status` does not refresh the token, and `/usage` is TUI-only, so a model call is the only non-interactive way.
 
 **Request.**
 - `Authorization: Bearer <token>`
@@ -96,7 +98,7 @@ File: `~/Library/Application Support/MenuTools/ai-limits-cache.json` (version 1,
 
 | Status text | Provider | Cause | What to do |
 |---|---|---|---|
-| `Login expired — run claude` | Claude | token expired (locally or HTTP 401) | Run button opens Terminal on `claude` |
+| `Login expired — run claude` | Claude | token expired (locally or HTTP 401) and auto-renew failed or is off | Run button opens Terminal on `claude` |
 | `Token lacks usage scope` | Claude | HTTP 403 | sign in again with `claude` |
 | `Rate limited, retry later` | Claude, Codex | HTTP 429 | wait; the card shows `Rate limited — retry in …` when there is no cache |
 | `Login expired — run codex` | Codex | HTTP 401 | Run button opens Terminal on `codex login` |

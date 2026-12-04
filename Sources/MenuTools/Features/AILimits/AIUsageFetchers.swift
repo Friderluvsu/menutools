@@ -8,10 +8,11 @@ import Security
 //   otherwise the `agy` CLI login (Keychain "gemini"/"antigravity") → cloudcode-pa quota API
 //
 // Claude token policy: Claude Code owns OAuth rotation, so we never run the refresh-token exchange and never
-// write its Keychain item. No documented non-interactive, non-inference `claude` command refreshes it either
-// (`claude auth status` only reports state — verified: expiresAt stays unchanged; `/status` and `/usage` are
-// TUI-only, not available with -p). While the token is expired we skip the doomed request and rely on the
-// cached numbers (AILimitsManager) until Claude Code rewrites the Keychain item.
+// write its Keychain item. No non-inference `claude` command refreshes it (`claude auth status` only reports
+// state — verified: expiresAt stays unchanged; `/status` and `/usage` are TUI-only). So when the token has
+// expired we let `claude -p` do one tiny Haiku call (no tools, one-line system prompt, ~600 tokens), during
+// which Claude Code refreshes and saves its own token (ClaudeLoginRenewer, at most once per 15 min). If that
+// fails too (refresh token dead) the card keeps the cached numbers and shows the Run button.
 
 
 
@@ -56,8 +57,17 @@ enum ClaudeUsageFetcher {
         let limits: [Limit]?
     }
 
+    private static let expiredMessage = "Login expired — run claude"
+
     static func fetch() async -> AIProviderUsage {
-        let expiredMessage = "Login expired — run claude"
+        let first = await fetchOnce()
+        guard first.status == .failed(expiredMessage), await ClaudeLoginRenewer.renew() else { return first }
+        // Claude Code rewrote its Keychain item: read the new token.
+        ExpiredGate.shared.clear()
+        return await fetchOnce()
+    }
+
+    private static func fetchOnce() async -> AIProviderUsage {
         let items = keychainItems()
         let stamp = keychainStamp(items)
         // Same Keychain items as the last expired read: nothing to re-read, nothing to ask.
@@ -256,6 +266,70 @@ enum ClaudeUsageFetcher {
     private static func decode(_ data: Data) -> Credentials.OAuth? {
         let trimmed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return (try? JSONDecoder().decode(Credentials.self, from: Data(trimmed.utf8)))?.claudeAiOauth
+    }
+}
+
+/// Lets Claude Code renew its own expired login without Terminal: one headless `claude -p` call on Haiku
+/// with no tools, MCP servers, hooks, plugins or session file. Claude Code refreshes the OAuth token before
+/// the request and saves it to its Keychain item; we never see or write the token.
+enum ClaudeLoginRenewer {
+    static let enabledKey = "AILimits.claudeAutoRenew"
+    /// A dead refresh token fails the same way every time, so retry no sooner than this.
+    private static let minimumGap: TimeInterval = 900
+    private static let gate = Gate()
+
+    static var isEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    /// true when `claude` answered, i.e. its login is valid again.
+    static func renew() async -> Bool {
+        guard isEnabled, let claude = claudePath(), gate.begin(minimumGap: minimumGap) else { return false }
+        let result = await AIFetchSupport.run(
+            claude,
+            [
+                "-p", "ok", "--model", "haiku", "--max-turns", "1", "--tools", "",
+                "--system-prompt", "Reply with OK.", "--strict-mcp-config", "--no-session-persistence",
+                "--disable-slash-commands", "--setting-sources", "project",
+                "--settings", #"{"disableAllHooks":true}"#, "--output-format", "json",
+            ],
+            timeout: 60, directory: FileManager.default.temporaryDirectory, environment: environment())
+        let text = String(decoding: result.output, as: UTF8.self)
+        guard result.status == 0, let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
+            let json = try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8)) as? [String: Any]
+        else { return false }
+        return json["is_error"] as? Bool == false
+    }
+
+    private static func claudePath() -> String? {
+        let home = NSHomeDirectory()
+        return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Clean environment: no inherited API keys or proxy settings, so `claude` uses its own Keychain login.
+    private static func environment() -> [String: String] {
+        let current = ProcessInfo.processInfo.environment
+        var env = [
+            "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "en_US.UTF-8", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        ]
+        for key in ["USER", "LOGNAME", "TMPDIR", "CLAUDE_CONFIG_DIR"] { env[key] = current[key] }
+        return env
+    }
+
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last = Date.distantPast
+
+        func begin(minimumGap: TimeInterval) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard Date.now.timeIntervalSince(last) >= minimumGap else { return false }
+            last = .now
+            return true
+        }
     }
 }
 
@@ -910,7 +984,8 @@ enum AIFetchSupport {
 
     /// Runs a tool with explicit arguments (no shell) off the main thread.
     static func run(
-        _ executable: String, _ arguments: [String], timeout: TimeInterval = 10, directory: URL? = nil
+        _ executable: String, _ arguments: [String], timeout: TimeInterval = 10, directory: URL? = nil,
+        environment: [String: String]? = nil
     ) async -> (output: Data, status: Int32) {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -918,6 +993,7 @@ enum AIFetchSupport {
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
                 process.currentDirectoryURL = directory
+                if let environment { process.environment = environment }
                 process.standardInput = FileHandle.nullDevice
                 let pipe = Pipe()
                 process.standardOutput = pipe

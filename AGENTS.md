@@ -27,6 +27,7 @@ Sources/
 │   │   ├── Shelf/                 # Temporary file drop storage: drag monitor, floating panel, drag-out source
 │   │   ├── SystemMonitor/         # CPU, RAM, temperature, network I/O, IP; ProcessLookup
 │   │   ├── SystemUtils/           # Eject disks, Empty Trash, auto-reset Google Drive
+│   │   ├── RemoteMouse/           # Phone touchpad: loopback HTTP+WebSocket server, CGEvent injector, cloudflared tunnel
 │   │   ├── UniversalControl/      # Keeps Universal Control enabled when auto-enable is on
 │   │   └── WindowManager/         # Green maximize (no Spaces), red quit on close (AX + event tap)
 │   ├── Helpers/
@@ -101,7 +102,7 @@ Run the bundle binary (`build/MenuTools.app/Contents/MacOS/MenuTools`), never a 
 6. **Launch & Termination**: the panel and its SwiftUI graph are built on first open (keeps idle footprint ~11 MB). SIGTERM (`killall`, logout) is routed to `NSApp.terminate` via a `DispatchSourceSignal`, so `applicationWillTerminate` always restores `pmset disablesleep`; `caffeinate` runs with `-w <our pid>` and dies with the app even on SIGKILL.
 7. **Startup Tasks**: Routine system maintenance fixes (such as ignoring buggy Google Drive FinderSync plugin) execute silently in the background on startup via `appState.systemUtils.autoResetGoogleDriveHelper()`.
 8. **AI Limits** (`Features/AILimits/`): read-only, no extra login. Refreshed on panel open (if older than 2 min) and every 5 min while open.
-   - Claude Code: Keychain service discovered by prefix (`Claude Code…credentials`, may carry a CLAUDE_CONFIG_DIR hash suffix), read via `/usr/bin/security find-generic-password -s <service> -w` (fallback `~/.claude/.credentials.json`) → `GET api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`). Never refresh the token ourselves — Claude Code owns rotation.
+   - Claude Code: Keychain service discovered by prefix (`Claude Code…credentials`, may carry a CLAUDE_CONFIG_DIR hash suffix), read via `/usr/bin/security find-generic-password -s <service> -w` (fallback `~/.claude/.credentials.json`) → `GET api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`). Never refresh the token ourselves — Claude Code owns rotation. On expiry `ClaudeLoginRenewer` runs one tiny headless `claude -p` Haiku call (at most every 15 min, Settings toggle "Auto-renew login") so Claude Code refreshes its own token.
    - Codex: `~/.codex/auth.json` → `GET chatgpt.com/backend-api/wham/usage`; offline fallback parses `token_count` events in `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`.
    - Antigravity: finds `language_server*` process with `--csrf_token`, ports via `lsof`, RPC `GetUserStatus` / `RetrieveUserQuotaSummary` on self-signed `https://127.0.0.1` (trust accepted for loopback only).
      - IDE closed → `agy` CLI login: Keychain `gemini`/`antigravity` (go-keyring, may be `go-keyring-base64:` prefixed; file fallback `~/.gemini/antigravity-cli/antigravity-oauth-token`) → `POST cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` → `retrieveUserQuotaSummary` (fallback `fetchAvailableModels`). Expired token → run `agy -p /usage --output-format json` (agy refreshes its own token); never refresh or write agy's token ourselves.
@@ -130,6 +131,12 @@ Run the bundle binary (`build/MenuTools.app/Contents/MacOS/MenuTools`), never a 
 - Known limit: a modal dialog opened from the panel with no button held still closes it, except for the converter path.
 - Details and state machine: `docs/knowledge-base/panel-and-drag.md`.
 
+## Phone Mouse (`Features/RemoteMouse/`)
+- Settings → Remote. One path for any network: the server listens on `127.0.0.1:8765` only, and a `cloudflared` quick tunnel (no account) publishes it as `https://*.trycloudflare.com/<token>` (QR in Settings, new URL each start, terminated on quit). The phone needs only a browser.
+- One port serves the page and a WebSocket (`/<token>/ws`), hand-rolled on `NWListener`. The random token in the path is the only credential; "New link" rotates it and drops connected phones.
+- Input is posted with `CGEvent` (needs Accessibility). Commands: `m dx dy`, `s dx dy`, `c l|r`, `d`/`u`. A disconnect releases a held button.
+- Details: `docs/knowledge-base/remote-mouse.md`.
+
 ## Shelf (`Features/Shelf/`)
 - Temporary drop storage. A global `.leftMouseDragged` monitor compares `NSPasteboard(.drag).changeCount` (throttled to 50 ms). Pasteboard types are read once per new drag, and only file drags show the shelf.
 - Floating panel: non-activating, never key, `.statusBar` level, top-centre under the menu bar, works over full-screen apps. Sized to content (min 220pt, up to 5 columns; scrolls only beyond 3 rows).
@@ -141,7 +148,7 @@ Run the bundle binary (`build/MenuTools.app/Contents/MacOS/MenuTools`), never a 
 
 ## Performance Rules
 - **Panel-scoped polling**: `AppState.onPopoverWillShow` starts and `onPopoverDidClose` stops System Monitor (2s), Network status (5s), Fan speed (2s; a 5s loop only in curve mode when closed) and AI Limits (5 min).
-- **Always-on watchers**: Clipboard `changeCount` check (1s), the Window Manager event tap (when Accessibility is granted), the Shelf drag monitor (when enabled), and Universal Control file watcher (when auto-enable is on). Battery is event-driven (power-source notifications, 0.5s coalescing) and never polled. The iMessage tap exists only while Messages is frontmost.
+- **Always-on watchers**: Clipboard `changeCount` check (1s), the Window Manager event tap (when Accessibility is granted), the Shelf drag monitor (when enabled), Universal Control file watcher (when auto-enable is on), and the Phone Mouse listener (idle socket, when enabled). Battery is event-driven (power-source notifications, 0.5s coalescing) and never polled. The iMessage tap exists only while Messages is frontmost.
 - **Timers** set an explicit tolerance with `Timer.publish(every:tolerance:)` or `timer.tolerance`, so the system can coalesce wakeups.
 - **Publish only on change**: assign published values only when they differ, so idle ticks never re-render SwiftUI.
 - **Event taps stay cheap**: the callback does a window-bounds pre-check, then the Accessibility hit test on a background queue. `mouseUp` is handled only after a consumed zoom click.
@@ -150,7 +157,7 @@ Run the bundle binary (`build/MenuTools.app/Contents/MacOS/MenuTools`), never a 
 
 ## Dashboard Layout (no scroll)
 - Panel width 360pt. Height is the natural content height reported by SwiftUI (`PanelHeightKey`). The top edge stays under the status item, and the height is capped at the screen's visible height.
-- The dashboard and Settings never scroll. Settings is split into segmented pages: General, Windows, Messages, Network.
+- The dashboard and Settings never scroll. Settings is split into segmented pages: General, Windows, Messages, Network, Remote.
 - Order: header (app icon, title, Eject disks, Empty Trash, Settings) → metrics (CPU, RAM, TEMP/FAN, NET, BAT; LAN/WAN copy chips) → AI Limits → quick toggles (Awake, Low Power, VPN, SpoofDPI) → converter (last 4 tasks, then "+N more") → shelf → clipboard (3 rows, ⌥⌘V).
 - Per-manager subviews: `MetricsCard` watches System Monitor, `FanTile` watches Fan Control, `BatteryTile` watches Battery, `AILimitsCard` watches AI Limits, `ConverterCard` watches the converter, `ShelfSection` watches Shelf, `ClipboardCard` watches Clipboard.
 - Keep labels short (see rule 5).

@@ -132,6 +132,7 @@ final class AppState: ObservableObject {
     let battery = BatteryManager()
     let windowManager = WindowManager()
     let universalControl = UniversalControlManager()
+    let remoteMouse = RemoteMouseManager()
     let aiLimits: AILimitsManager
 
     private var cancellables = Set<AnyCancellable>()

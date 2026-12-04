@@ -557,5 +557,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ShelfManager.shared.stop()
         // Synchronous: the process exits right after this returns, so no Task would ever run.
         appState?.antiSleep.prepareForTermination()
+        appState?.remoteMouse.stop()  // terminates cloudflared
     }
 }
