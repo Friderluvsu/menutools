@@ -604,16 +604,13 @@ private struct DashboardView: View {
         case .toggles:
             VStack(spacing: MacToolsTheme.sectionSpacing) {
                 HStack(spacing: MacToolsTheme.sectionSpacing) {
-                    AntiSleepToggle(antiSleep: appState.antiSleep) { openAntiSleepPicker(.awake) }
-                    ClosedLidToggle(antiSleep: appState.antiSleep) { openAntiSleepPicker(.lid) }
+                    StayAwakeToggle(
+                        antiSleep: appState.antiSleep, restMode: appState.restMode,
+                        openAwake: { openAntiSleepPicker(.awake) }, openLid: { openAntiSleepPicker(.lid) })
                     LowPowerToggle(battery: appState.battery)
                     VPNToggle(network: appState.network, monitor: appState.systemMonitor)
                     SpoofToggle(network: appState.network, monitor: appState.systemMonitor)
-                }
-                HStack(spacing: MacToolsTheme.sectionSpacing) {
-                    RestToggle(restMode: appState.restMode)
-                    SleepWhenDoneToggle(afterDone: appState.afterDone)
-                    WakeWhenDoneToggle(afterDone: appState.afterDone)
+                    WhenDoneToggle(afterDone: appState.afterDone)
                 }
             }
         case .converter:
@@ -863,6 +860,8 @@ private struct QuickToggle: View {
     let isActive: Bool
     var isWorking = false
     var help: String
+    /// Right-click menu. Shown as a small chevron in the corner, which also opens it.
+    var menu: [QuickMenuItem] = []
     let action: () -> Void
 
     var body: some View {
@@ -892,153 +891,187 @@ private struct QuickToggle: View {
                 RoundedRectangle(cornerRadius: theme.radius(8), style: .continuous)
                     .strokeBorder(isActive ? color.opacity(0.35) : theme.cardStroke, lineWidth: theme.strokeWidth)
             )
+            .overlay(alignment: .topTrailing) {
+                if !menu.isEmpty {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 6.5, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 16, height: 14)
+                        .contentShape(Rectangle())
+                        .onTapGesture { QuickMenuItem.popUp(menu) }
+                        .padding(.top, 2)
+                        .padding(.trailing, 1)
+                }
+            }
             .contentShape(Rectangle())
             .hoverHighlight(cornerRadius: 8)
         }
         .buttonStyle(.plain)
         .suppressesFocusRing()
         .help(help)
-    }
-}
-
-/// Awake: no idle sleep, display kept on (optional). Closing the lid still sleeps.
-private struct AntiSleepToggle: View {
-    @ObservedObject var antiSleep: AntiSleepManager
-    let openPicker: () -> Void
-
-    var body: some View {
-        QuickToggle(
-            title: antiSleep.awakeOn ? antiSleep.statusText : "Awake",
-            icon: antiSleep.lastError == nil ? "cup.and.saucer" : "exclamationmark.triangle",
-            color: .orange,
-            isActive: antiSleep.awakeOn,
-            help: antiSleep.lastError
-                ?? (antiSleep.awakeOn ? "Awake on · click to stop" : "Keep the Mac and screen awake"),
-            action: {
-                if antiSleep.awakeOn { antiSleep.deactivate() } else { openPicker() }
+        .contextMenu {
+            ForEach(menu) { item in
+                Button(item.checked ? "✓ " + item.title : item.title, action: item.action)
             }
-        )
+        }
     }
 }
 
-/// Closed-lid: keeps running with the lid closed (pmset disablesleep), stops at the battery guard.
-private struct ClosedLidToggle: View {
+/// One row of a quick tile's menu.
+struct QuickMenuItem: Identifiable {
+    let title: String
+    var checked = false
+    let action: () -> Void
+    var id: String { title }
+
+    /// Opens the same rows as an AppKit menu under the pointer (chevron and left-click entry point).
+    @MainActor static func popUp(_ items: [QuickMenuItem]) {
+        let menu = NSMenu()
+        for item in items {
+            let row = ClosureMenuItem(title: item.title, handler: item.action)
+            row.state = item.checked ? .on : .off
+            menu.addItem(row)
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+private final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+    }
+
+    required init(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func fire() { handler() }
+}
+
+/// One tile for the three ways to keep the Mac up. Click: start Awake, or stop the mode that is
+/// shown. Menu: Awake (screen on), Lid closed (pmset disablesleep, battery guard), Rest (screen
+/// off, Low Power, ends on input). Shown priority when several run: Lid, Rest, Awake.
+private struct StayAwakeToggle: View {
     @ObservedObject var antiSleep: AntiSleepManager
-    let openPicker: () -> Void
+    @ObservedObject var restMode: RestModeManager
+    let openAwake: () -> Void
+    let openLid: () -> Void
 
     var body: some View {
         if !antiSleep.lidOn && antiSleep.sleepRestoreFailed {
             // Off, but pmset still blocks sleep: stay highlighted until the restore succeeds.
             QuickToggle(
-                title: "Retry",
-                icon: "exclamationmark.triangle",
-                color: .orange,
-                isActive: true,
-                help: "Sleep still disabled · click to restore",
-                action: { antiSleep.retryRestoreSleep() }
-            )
+                title: "Retry", icon: "exclamationmark.triangle", color: .orange, isActive: true,
+                help: "Sleep still disabled · click to restore", menu: menu,
+                action: { antiSleep.retryRestoreSleep() })
+        } else if antiSleep.lidOn || antiSleep.lidWorking {
+            QuickToggle(
+                title: antiSleep.lidOn ? antiSleep.lidStatusText : "Lid", icon: "laptopcomputer", color: .indigo,
+                isActive: antiSleep.lidOn, isWorking: antiSleep.lidWorking, help: lidHelp, menu: menu,
+                action: { antiSleep.deactivateLid() })
+        } else if restMode.isOn {
+            QuickToggle(
+                title: "Resting", icon: "moon.stars", color: .teal, isActive: true,
+                help: "Rest on · click to end", menu: menu,
+                action: { restMode.stop(wakeDisplay: true) })
         } else {
             QuickToggle(
-                title: antiSleep.lidOn ? antiSleep.lidStatusText : "Lid",
-                icon: antiSleep.lidError == nil || antiSleep.lidOn ? "laptopcomputer" : "exclamationmark.triangle",
-                color: .indigo,
-                isActive: antiSleep.lidOn,
-                isWorking: antiSleep.lidWorking,
-                help: help,
-                action: {
-                    if antiSleep.lidOn { antiSleep.deactivateLid() } else { openPicker() }
-                }
-            )
+                title: antiSleep.awakeOn ? antiSleep.statusText : "Awake",
+                icon: error == nil ? "cup.and.saucer" : "exclamationmark.triangle",
+                color: .orange, isActive: antiSleep.awakeOn,
+                help: error ?? (antiSleep.awakeOn ? "Awake on · click to stop" : "Keep awake · right-click: Lid, Rest"),
+                menu: menu,
+                action: { if antiSleep.awakeOn { antiSleep.deactivate() } else { openAwake() } })
         }
     }
 
-    private var help: String {
-        if antiSleep.lidOn {
-            let guardText = antiSleep.lidBatteryGuard > 0 ? " · stops at \(antiSleep.lidBatteryGuard)%" : ""
-            return "Closed-lid on\(guardText) · click to stop"
-        }
-        return antiSleep.lidError ?? "Keep running with the lid closed"
+    private var error: String? { antiSleep.lastError ?? antiSleep.lidError }
+
+    private var lidHelp: String {
+        let guardText = antiSleep.lidBatteryGuard > 0 ? " · stops at \(antiSleep.lidBatteryGuard)%" : ""
+        return "Lid closed on\(guardText) · click to stop"
     }
-}
 
-/// Rest mode, the same switch as the phone's Rest button: agents keep running, Low Power on, display
-/// off. The start waits a moment so the click's own mouse-up cannot wake the display and end it.
-private struct RestToggle: View {
-    @ObservedObject var restMode: RestModeManager
-
-    var body: some View {
-        QuickToggle(
-            title: restMode.isOn ? "Resting" : "Rest",
-            icon: "moon.stars",
-            color: .teal,
-            isActive: restMode.isOn,
-            help: restMode.isOn
-                ? "Rest mode on · click to end"
-                : "Screen off, agents keep running · ends on keyboard or mouse",
-            action: {
+    private var menu: [QuickMenuItem] {
+        [
+            QuickMenuItem(title: "Awake", checked: antiSleep.awakeOn) {
+                if antiSleep.awakeOn { antiSleep.deactivate() } else { openAwake() }
+            },
+            QuickMenuItem(title: "Lid closed", checked: antiSleep.lidOn) {
+                if antiSleep.lidOn { antiSleep.deactivateLid() } else { openLid() }
+            },
+            QuickMenuItem(title: "Rest · screen off", checked: restMode.isOn) {
                 if restMode.isOn {
                     restMode.stop(wakeDisplay: true)
                 } else {
+                    // Wait so the click's own mouse-up cannot wake the display and end Rest at once.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                         MainActor.assumeIsolated { restMode.start() }
                     }
                 }
-            }
-        )
+            },
+        ]
     }
 }
 
-/// Ends Awake and Closed-lid and sleeps the Mac once no session runs (input waits over 5 min count as done).
-private struct SleepWhenDoneToggle: View {
+/// One tile for both "when every session is done" actions: Sleep (ends Awake and Lid, sleeps after
+/// 60 s without input) and Alarm (rings here and on the phone). Click: menu when idle, cancel when
+/// armed, stop when ringing.
+private struct WhenDoneToggle: View {
     @ObservedObject var afterDone: AfterDoneManager
 
     var body: some View {
         QuickToggle(
             title: title,
-            icon: "moon.zzz",
-            color: .purple,
-            isActive: afterDone.sleepArmed,
-            help: afterDone.sleepWaitsForAway
-                ? "Sessions are done · sleeps after 60 s without keyboard or mouse · click to cancel"
-                : afterDone.sleepArmed
-                ? "Sleeps when every session is done · click to cancel"
-                : "Sleep the Mac when every session is done",
-            action: { afterDone.toggleSleep() }
-        )
+            icon: afterDone.alarmOn
+                ? "bell.and.waves.left.and.right" : (afterDone.sleepArmed ? "moon.zzz" : "bell"),
+            color: afterDone.sleepArmed && !afterDone.alarmOn ? .purple : .pink,
+            isActive: afterDone.sleepArmed || afterDone.wakeArmed || afterDone.alarmOn,
+            help: help,
+            menu: menu,
+            action: {
+                if afterDone.alarmOn {
+                    afterDone.stopAlarm()
+                } else if afterDone.sleepArmed || afterDone.wakeArmed {
+                    if afterDone.sleepArmed { afterDone.toggleSleep() }
+                    if afterDone.wakeArmed { afterDone.toggleWake() }
+                } else {
+                    QuickMenuItem.popUp(menu)
+                }
+            })
+    }
+
+    private var menu: [QuickMenuItem] {
+        [
+            QuickMenuItem(title: "Sleep when done", checked: afterDone.sleepArmed) { afterDone.toggleSleep() },
+            QuickMenuItem(title: "Alarm when done", checked: afterDone.wakeArmed) { afterDone.toggleWake() },
+        ]
     }
 
     private var title: String {
-        guard afterDone.sleepArmed else { return "Sleep when done" }
-        if afterDone.sleepWaitsForAway { return "Sleep when away" }
-        if let left = afterDone.sleepCountdown { return "Sleep in \(left)s" }
-        return "Sleep · \(afterDone.busyText ?? "waiting")"
-    }
-}
-
-/// Rings here and on the phone (Terax) once no session runs. Click stops the alarm.
-private struct WakeWhenDoneToggle: View {
-    @ObservedObject var afterDone: AfterDoneManager
-
-    var body: some View {
-        QuickToggle(
-            title: title,
-            icon: afterDone.alarmOn ? "bell.and.waves.left.and.right" : "bell",
-            color: .pink,
-            isActive: afterDone.wakeArmed || afterDone.alarmOn,
-            help: afterDone.alarmOn
-                ? "Ringing · click to stop"
-                : afterDone.wakeArmed
-                    ? "Rings when every session is done · click to cancel"
-                    : "Ring here and on the phone when every session is done",
-            action: { afterDone.toggleWake() }
-        )
+        if afterDone.alarmOn { return "Stop alarm" }
+        if afterDone.sleepArmed {
+            if afterDone.sleepWaitsForAway { return "Sleep · away" }
+            if let left = afterDone.sleepCountdown { return "Sleep \(left)s" }
+        }
+        if afterDone.wakeArmed, let left = afterDone.wakeCountdown { return "Alarm \(left)s" }
+        switch (afterDone.sleepArmed, afterDone.wakeArmed) {
+        case (true, true): return "Sleep+Alarm"
+        case (true, false): return "Sleep"
+        case (false, true): return "Alarm"
+        default: return "When done"
+        }
     }
 
-    private var title: String {
-        if afterDone.alarmOn { return "Ringing · stop" }
-        guard afterDone.wakeArmed else { return "Wake me when done" }
-        if let left = afterDone.wakeCountdown { return "Ringing in \(left)s" }
-        return "Alarm · \(afterDone.busyText ?? "waiting")"
+    private var help: String {
+        if afterDone.alarmOn { return "Ringing · click to stop" }
+        if afterDone.sleepWaitsForAway { return "Sessions done · sleeps after 60 s without keyboard or mouse" }
+        if afterDone.sleepArmed || afterDone.wakeArmed {
+            return "Waiting for sessions (\(afterDone.busyText ?? "busy")) · click to cancel"
+        }
+        return "When every session is done: sleep or ring"
     }
 }
 
