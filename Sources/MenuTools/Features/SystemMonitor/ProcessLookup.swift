@@ -33,11 +33,38 @@ enum ProcessLookup {
     /// Claude Code's binary is named after its version (`2.1.316`); the install path carries `claude`.
     nonisolated static func isLiveClaude(_ pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
-        return String(cString: path).split(separator: "/").contains {
-            $0.caseInsensitiveCompare("claude") == .orderedSame
+        let hasClaudeComponent = { (full: String) in
+            full.split(separator: "/").contains { $0.caseInsensitiveCompare("claude") == .orderedSame }
         }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0, hasClaudeComponent(String(cString: path)) { return true }
+        // An update can move the running version's binary away (e.g. to ~/.Trash/2.1.326) while the
+        // process keeps running; once the Trash is emptied `proc_pidpath` fails outright. The path it
+        // was launched by (`~/.local/bin/claude`) still says so; a dead pid has no arguments.
+        guard let launch = launchPaths(pid) else { return false }
+        return launch.contains {
+            hasClaudeComponent($0) || URL(fileURLWithPath: $0).lastPathComponent.caseInsensitiveCompare("claude") == .orderedSame
+        }
+    }
+
+    /// The exec path and argv[0] the process was started with (`KERN_PROCARGS2`), same user only.
+    nonisolated private static func launchPaths(_ pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        // Layout: argc (Int32), exec path, NUL padding, argv[0], ...
+        var index = MemoryLayout<Int32>.size
+        func nextString() -> String? {
+            while index < size, buffer[index] == 0 { index += 1 }
+            guard index < size else { return nil }
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            return String(decoding: buffer[start..<index], as: UTF8.self)
+        }
+        guard let execPath = nextString() else { return nil }
+        return [execPath] + (nextString().map { [$0] } ?? [])
     }
 
     /// Codex CLI binary is named `codex` (mise shim or install dir). ChatGPT.app is not this.
@@ -51,7 +78,7 @@ enum ProcessLookup {
     }
 
     nonisolated static func liveCodexPids() -> [pid_t] {
-        pids { isLiveCodex($0) }
+        pids(key: "codex") { isLiveCodex($0) }
     }
 
     /// Cursor's terminal agent runs as `node` from `~/.local/share/cursor-agent/versions/…`. The copy
@@ -67,12 +94,12 @@ enum ProcessLookup {
     }
 
     nonisolated static func liveCursorCLIPids() -> [pid_t] {
-        pids { isCursorCLI($0) }
+        pids(key: "cursorcli") { isCursorCLI($0) }
     }
 
     /// The Antigravity CLI: a binary named `agy`, outside the IDE bundle.
     nonisolated static func liveAgyPids() -> [pid_t] {
-        pids { pid in
+        pids(key: "agy") { pid in
             var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
             guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
             let full = String(cString: path)
@@ -146,19 +173,43 @@ enum ProcessLookup {
         }
     }
 
+    /// `kill(pid, 0)`, not `proc_pidpath`: the path lookup fails for a live process whose binary
+    /// was deleted (an updated CLI whose old version was trashed and emptied).
     nonisolated static func isAlive(_ pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        return proc_pidpath(pid, &path, UInt32(path.count)) > 0
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 
-    nonisolated private static func pids(matching: (pid_t) -> Bool) -> [pid_t] {
+    /// Verdict per pid for each query. A tick lists the pids (one syscall) and classifies only pids
+    /// not seen before; pids that matched are re-verified (one `proc_pidpath` each), so a reused pid
+    /// is caught. The ~800-process `proc_pidpath` walk no longer runs on every 2 s session tick.
+    nonisolated(unsafe) private static var verdicts: [String: (at: Date, map: [pid_t: Bool])] = [:]
+
+    nonisolated private static func pids(key: String, matching: (pid_t) -> Bool) -> [pid_t] {
         let capacity = Int(proc_listallpids(nil, 0))
         guard capacity > 0 else { return [] }
         var list = [pid_t](repeating: 0, count: capacity + 16)
         let count = Int(proc_listallpids(&list, Int32(list.count * MemoryLayout<pid_t>.size)))
         guard count > 0 else { return [] }
-        return list.prefix(count).filter { $0 > 0 && matching($0) }
+        matchLock.lock()
+        // Full re-walk every 30 s, so a pid that exec'd into a new binary after first sight is found
+        // (a launcher script that execs the CLI); new pids are classified on the tick they appear.
+        let cached = verdicts[key]
+        let previous = (cached.map { Date().timeIntervalSince($0.at) < 30 } ?? false) ? cached!.map : [:]
+        matchLock.unlock()
+        var next: [pid_t: Bool] = [:]
+        next.reserveCapacity(count)
+        var result: [pid_t] = []
+        for pid in list.prefix(count) where pid > 0 {
+            let verdict: Bool
+            if let old = previous[pid] { verdict = old ? matching(pid) : false } else { verdict = matching(pid) }
+            next[pid] = verdict
+            if verdict { result.append(pid) }
+        }
+        matchLock.lock()
+        verdicts[key] = (previous.isEmpty ? Date() : cached?.at ?? Date(), next)
+        matchLock.unlock()
+        return result
     }
 
     /// Parent pid, or nil when the process is gone or is init.

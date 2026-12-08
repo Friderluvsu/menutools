@@ -18,9 +18,13 @@ final class ClaudeTranscriptUsage: @unchecked Sendable {
         var transcriptDirectory: URL?
         var missedAt: Date?
         var files: [String: FileCursor] = [:]
-        var seen: Set<String> = []
+        /// FNV-1a hashes of counted message ids. Ids are ~30-byte heap strings; a dozen long-lived
+        /// sessions held hundreds of thousands of them (tens of MB).
+        var seen: Set<UInt64> = []
         var usage = SessionUsage()
         var subagentsCheckedAt: Date = .distantPast
+        /// Working on the previous pass: one more subagent pass after it stops catches the last lines.
+        var wasBusy = true
     }
 
     private let lock = NSLock()
@@ -71,6 +75,11 @@ final class ClaudeTranscriptUsage: @unchecked Sendable {
         let main = directory.appendingPathComponent(session.sessionId + ".jsonl")
         read(main, state: &state, isMain: true)
 
+        // An idle session's subagents write nothing: listing and stat'ing every subagent transcript of
+        // a dozen long-lived idle sessions every 2 s was most of this pass.
+        let busy = session.isWorking || session.hasActiveWork
+        defer { state.wasBusy = busy }
+        guard busy || state.wasBusy else { return }
         let now = Date()
         guard now.timeIntervalSince(state.subagentsCheckedAt) >= Self.subagentListInterval else { return }
         state.subagentsCheckedAt = now
@@ -85,9 +94,9 @@ final class ClaudeTranscriptUsage: @unchecked Sendable {
     /// Reads the bytes added since the last pass and folds any new assistant messages into the totals.
     private func read(_ url: URL, state: inout SessionState, isMain: Bool) {
         var cursor = state.files[url.path] ?? FileCursor()
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-            let size = (attributes[.size] as? NSNumber)?.uint64Value
-        else { return }
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_size >= 0 else { return }
+        let size = UInt64(info.st_size)
         if size < cursor.offset {
             // Truncated or replaced: start over for this file (totals from it stay; it is rare).
             cursor = FileCursor()
@@ -140,6 +149,16 @@ final class ClaudeTranscriptUsage: @unchecked Sendable {
         }
     }
 
+    /// Stable 64-bit FNV-1a; a collision (about 1 in 3·10^7 at a million ids) drops one message's tokens.
+    private static func idHash(_ id: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in id.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return hash
+    }
+
     private func absorb(_ line: Data, state: inout SessionState, isMain: Bool) {
         guard line.count > 40, Self.contains(line, Self.assistantMarker), Self.contains(line, Self.usageMarker),
             let entry = try? decoder.decode(TranscriptLine.self, from: line),
@@ -147,8 +166,7 @@ final class ClaudeTranscriptUsage: @unchecked Sendable {
         else { return }
         let id = message.id ?? ""
         if !id.isEmpty {
-            guard !state.seen.contains(id) else { return }
-            state.seen.insert(id)
+            guard state.seen.insert(Self.idHash(id)).inserted else { return }
         }
         let input = usage.inputTokens ?? 0
         let output = usage.outputTokens ?? 0

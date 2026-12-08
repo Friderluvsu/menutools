@@ -25,9 +25,9 @@ enum CodexRolloutUsage {
         lock.unlock()
         let now = Date()
         if let cached, now.timeIntervalSince(cached.readAt) < minimumInterval { return cached.usage }
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: rolloutPath),
-            let size = (attributes[.size] as? NSNumber)?.uint64Value
-        else { return nil }
+        var info = stat()
+        guard stat(rolloutPath, &info) == 0, info.st_size >= 0 else { return nil }
+        let size = UInt64(info.st_size)
         if let cached, cached.size == size { return cached.usage }
         let usage = read(rolloutPath, size: size)
         lock.lock()

@@ -203,6 +203,8 @@ private struct SettingsSectionPage: View {
     @ObservedObject private var shelf = ShelfManager.shared
     @Binding var isAddingCustomException: Bool
     @Binding var customBundleId: String
+    /// Windows sub-page: "controls" or "layouts".
+    @AppStorage("WindowsSettingsTab") private var windowsTab = "controls"
 
     init(
         page: SettingsSection,
@@ -229,8 +231,19 @@ private struct SettingsSectionPage: View {
                 ThemeGallery()
                 DashboardLayoutCard()
             case .windows:
-                permissionsCard
-                windowControlsCard
+                Picker("", selection: $windowsTab) {
+                    Text("Controls").tag("controls")
+                    Text("Layouts").tag("layouts")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                if windowsTab == "layouts" {
+                    WindowLayoutsPage(windowManager: appState.windowManager)
+                } else {
+                    permissionsCard
+                    windowControlsCard
+                }
             case .mouse:
                 MouseSettingsPage(mouse: appState.mouse)
             case .messages:
@@ -578,18 +591,23 @@ private struct SettingsSectionPage: View {
 
             LidBatteryGuardRow(antiSleep: appState.antiSleep)
 
+            AlarmSoundRow(converter: appState.converter)
+
+            ChimesRow()
+
             Divider().opacity(0.35)
 
-            SettingsRow(title: "Universal Control auto-enable") {
-                toggle(
-                    get: { appState.universalControl.isAutoEnableEnabled },
-                    set: { appState.universalControl.isAutoEnableEnabled = $0 })
-            }
-
-            SettingsRow(title: "Launch at login") {
-                toggle(
-                    get: { appState.launchAtLogin },
-                    set: { _ in appState.toggleLaunchAtLogin() })
+            SettingsRow(title: "Auto") {
+                HStack(spacing: 3) {
+                    ChipToggle(
+                        title: "Launch at login", help: "Open MenuTools at login",
+                        isOn: Binding(get: { appState.launchAtLogin }, set: { _ in appState.toggleLaunchAtLogin() }))
+                    ChipToggle(
+                        title: "Universal Control", help: "Keep Universal Control enabled",
+                        isOn: Binding(
+                            get: { appState.universalControl.isAutoEnableEnabled },
+                            set: { appState.universalControl.isAutoEnableEnabled = $0 }))
+                }
             }
         }
     }
@@ -669,6 +687,130 @@ private struct LidBatteryGuardRow: View {
             .frame(width: 80)
             .help("Closed-lid turns off at this battery level when unplugged")
         }
+    }
+}
+
+/// Wake-me-when-done alarm: a system sound or a music file (looped), a play button to hear it,
+/// and "Louder" (volume up every 5 s while it rings).
+private struct AlarmSoundRow: View {
+    /// For its ffmpeg path: files AVAudioPlayer cannot open are converted with it.
+    let converter: MediaConverterManager
+    @ObservedObject private var settings = AlarmSoundSettings.shared
+    @Environment(\.appTheme) private var theme
+    @State private var error: String?
+    @State private var converting = false
+    private static let choose = "#choose"
+
+    var body: some View {
+        SettingsRow(title: "Alarm sound") {
+            HStack(spacing: 3) {
+                PopupPicker(items: items, selection: selection, width: 108)
+                    .help(error ?? "Wake me when done plays this")
+                Button {
+                    settings.togglePreview()
+                } label: {
+                    Image(systemName: settings.previewing ? "stop.fill" : "play.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(settings.previewing ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.secondary))
+                        .frame(width: 24, height: 20)
+                        .background(
+                            settings.previewing ? theme.accent.opacity(0.15) : Color.primary.opacity(0.05),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(settings.previewing ? "Stop" : "Play")
+                ChipToggle(title: "Louder", help: "Volume up every 5 s while it rings", isOn: $settings.louder)
+                    .fixedSize()
+            }
+        }
+        .onDisappear { settings.stopPreview() }
+    }
+
+    private var items: [PopupItem<String>] {
+        var items: [PopupItem<String>] = AlarmSoundSettings.systemSounds.map { PopupItem(title: $0, value: $0) }
+        items.append(.header("Music"))
+        if let name = settings.fileName {
+            items.append(PopupItem(title: name, value: AlarmSoundSettings.fileChoice))
+        }
+        items.append(PopupItem(title: converting ? "Converting…" : error ?? "Choose file…", value: Self.choose))
+        return items
+    }
+
+    private var selection: Binding<String> {
+        Binding(
+            get: { settings.sound },
+            set: { value in
+                settings.stopPreview()
+                if value == Self.choose {
+                    // After the menu has closed: the modal chooser takes focus and hides the panel.
+                    DispatchQueue.main.async { MainActor.assumeIsolated { chooseFile() } }
+                    return
+                }
+                error = nil
+                settings.sound = value
+                settings.togglePreview()
+            })
+    }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        let picked = panel.runModal() == .OK ? panel.url : nil
+        AppDelegate.sharedInstance?.reopenPanelIfHidden()
+        guard let picked else {
+            // The popup still shows "Choose file…"; redraw it on the saved choice.
+            settings.objectWillChange.send()
+            return
+        }
+        converting = true
+        Task { @MainActor in
+            error = await settings.useFile(picked, ffmpeg: converter.ffmpegPath)
+            converting = false
+            settings.objectWillChange.send()
+        }
+    }
+}
+
+/// Sound pack for "needs input", "finished" and limit warnings. The three buttons play each one.
+private struct ChimesRow: View {
+    @ObservedObject private var settings = ChimeSettings.shared
+
+    var body: some View {
+        SettingsRow(title: "Chimes") {
+            HStack(spacing: 3) {
+                PopupPicker(
+                    items: ChimePack.allCases.map { PopupItem(title: $0.title, value: $0) },
+                    selection: Binding(
+                        get: { settings.pack },
+                        set: { pack in
+                            settings.pack = pack
+                            settings.preview(.done)
+                        }), width: 108
+                )
+                .help("Sounds for session and limit alerts")
+                play("questionmark.bubble", .input, "Needs input")
+                play("checkmark.circle", .done, "Finished")
+                play("exclamationmark.triangle", .warning, "Limit warning")
+            }
+        }
+    }
+
+    private func play(_ symbol: String, _ event: ChimeEvent, _ help: String) -> some View {
+        Button {
+            settings.preview(event)
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 20)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Play: \(help)")
     }
 }
 
@@ -764,11 +906,17 @@ private struct StatusLightsRows: View {
         return items
     }
 
-    private static let iconItems: [PopupItem<MenuBarIconStyle>] = MenuBarIconStyle.allCases.map { style in
-        PopupItem(
-            title: style.rawValue,
-            image: NSImage(systemSymbolName: style.symbolName, accessibilityDescription: nil),
-            value: style)
+    /// Grouped Battery / Static / Animated; the animated icons draw their own preview.
+    private static let iconItems: [PopupItem<MenuBarIconStyle>] = MenuBarIconStyle.Group.allCases.flatMap { group in
+        [PopupItem<MenuBarIconStyle>.header(group.rawValue)]
+            + MenuBarIconStyle.allCases.filter { $0.group == group }.map { style in
+                PopupItem(
+                    title: style.rawValue,
+                    image: style == .tiles
+                        ? TilesIcon.templateImage(side: 14)
+                        : NSImage(systemSymbolName: style.symbolName, accessibilityDescription: nil),
+                    value: style)
+            }
     }
 
     private static let busyHelp = "Busy timer: a line under the icon fills over an hour of work"
@@ -783,40 +931,60 @@ private struct StatusLightsRows: View {
     }
 }
 
-/// Items shown beside the menu bar icon: one switch per item, lit when shown.
+/// Items shown beside the menu bar icon: one switch per item, lit when shown. Switches (lit in their
+/// menu bar colour) on the first row, stats on their own; one row of twelve was wider than the panel.
 private struct MenuBarItemsRow: View {
     @ObservedObject private var store = MenuBarItemsStore.shared
 
     var body: some View {
         SettingsRow(title: "Menu bar") {
             HStack(spacing: 3) {
-                ForEach(MenuBarItem.allCases) { item in
-                    ExtraToggle(
-                        symbol: item.symbol, help: item.title,
-                        isOn: Binding(get: { store.items.contains(item) }, set: { _ in store.toggle(item) }))
+                ForEach(MenuBarItem.switches) { item in toggle(item) }
+            }
+        }
+        Group {
+            SettingsRow(title: "Only while on", isSecondary: true) {
+                Toggle("", isOn: $store.onlyOn)
+                    .labelsHidden()
+                    .toggleStyle(.smallSwitch)
+                    .controlSize(.small)
+                    .help("Show a switch only while it is on")
+            }
+            SettingsRow(title: "Stats", isSecondary: true) {
+                HStack(spacing: 3) {
+                    ForEach(MenuBarItem.stats) { item in toggle(item) }
                 }
             }
         }
+        .padding(.leading, 12)
+    }
+
+    private func toggle(_ item: MenuBarItem) -> some View {
+        ExtraToggle(
+            symbol: item.symbol, help: item.title, color: item.color.map { Color(nsColor: $0) },
+            isOn: Binding(get: { store.items.contains(item) }, set: { _ in store.toggle(item) }))
     }
 }
 
-/// Small icon switch: lit when on.
+/// Small icon switch: lit when on, in `color` when given, else the theme accent.
 private struct ExtraToggle: View {
     let symbol: String
     let help: String
+    var color: Color? = nil
     @Binding var isOn: Bool
     @Environment(\.appTheme) private var theme
 
     var body: some View {
+        let lit = color ?? theme.accent
         Button {
             isOn.toggle()
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isOn ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(isOn ? AnyShapeStyle(lit) : AnyShapeStyle(.tertiary))
                 .frame(width: 24, height: 20)
                 .background(
-                    isOn ? theme.accent.opacity(0.15) : Color.primary.opacity(0.05),
+                    isOn ? lit.opacity(0.15) : Color.primary.opacity(0.05),
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
                 .contentShape(Rectangle())
@@ -843,6 +1011,9 @@ private struct AILimitsProvidersRow: View {
                             get: { manager.enabledProviders.contains(provider) },
                             set: { manager.setEnabled(provider, $0) }))
                 }
+                ExtraToggle(
+                    symbol: manager.warningsEnabled ? "bell.fill" : "bell", help: "Warn at 80% and 95%",
+                    isOn: $manager.warningsEnabled)
             }
         }
     }

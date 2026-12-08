@@ -1,10 +1,24 @@
 import AppKit
 
-/// Count styles (Halo, Pills, Moons, Galaxy): one mark per session, up to 3 per state, laid out by
+/// Count styles (Halo, Pills, Moons, Galaxy): one mark per session, up to 9 in all, laid out by
 /// how many there are. One session alone fills the icon; more split it. Marks of one state sit
 /// together (input, running, ended, in that order). Quiet shows a plain outline in the menu bar colour.
 enum CountLayout {
+    /// Scenes (`SceneLights.swift`) have three slots per state (Matrix rows, Radar blips).
     static let maxPerState = 3
+    /// Halo, Pills, Moons and Galaxy: marks in all. Past it the fullest state gives up marks first,
+    /// so every state with a session keeps at least one.
+    static let maxMarks = 9
+
+    /// Pills: each pill keeps at least this width; past that the icon grows wider instead.
+    static let minPill: CGFloat = 4.6
+    static let pillGap: CGFloat = 1.3
+    static let pillHeight: CGFloat = 13
+    static let pillsBaseWidth: CGFloat = 20
+
+    static func pillsWidth(_ n: Int) -> CGFloat {
+        max(pillsBaseWidth, CGFloat(n) * minPill + CGFloat(max(n - 1, 0)) * pillGap)
+    }
 
     struct Item {
         enum Kind {
@@ -36,14 +50,29 @@ enum CountLayout {
         (0..<3).map { index in min(max(index < counts.count ? counts[index] : 0, 0), maxPerState) }
     }
 
-    /// (state, slot) for every mark, in drawing order.
+    /// (state, slot) for every mark, in drawing order. Scenes: up to `maxPerState` each.
     static func marks(_ counts: [Int]) -> [(state: Int, slot: Int)] {
-        clamp(counts).enumerated().flatMap { state, count in (0..<count).map { (state, $0) } }
+        expand(clamp(counts))
+    }
+
+    /// Halo, Pills, Moons, Galaxy: one mark per session, `maxMarks` in all.
+    static func countMarks(_ counts: [Int]) -> [(state: Int, slot: Int)] {
+        var shown = raw(counts)
+        while shown.reduce(0, +) > maxMarks {
+            // The fullest state (the later one on a tie, so input keeps its marks) loses one.
+            let fullest = shown.indices.max { shown[$0] < shown[$1] || (shown[$0] == shown[$1] && $0 < $1) }!
+            shown[fullest] -= 1
+        }
+        return expand(shown)
+    }
+
+    private static func expand(_ counts: [Int]) -> [(state: Int, slot: Int)] {
+        counts.enumerated().flatMap { state, count in (0..<count).map { (state, $0) } }
     }
 
     static func items(style: StatusLightStyle, counts: [Int]) -> [Item] {
         if style.isScene { return sceneItems(style: style, counts: raw(counts)) }
-        let marks = marks(counts)
+        let marks = countMarks(counts)
         let n = marks.count
         guard n > 0 else { return [] }
         func key(_ mark: (state: Int, slot: Int)) -> String { "\(mark.state)-\(mark.slot)" }
@@ -60,10 +89,11 @@ enum CountLayout {
                 return Item(key: key(mark), state: mark.state, kind: .arc(start: start, end: start + length))
             }
         case .pills:
-            // One wide pill split into equal pills with the same small gap between all of them.
-            let width = style.contentSize.width
-            let height: CGFloat = 11
-            let gap: CGFloat = 1.2
+            // One wide pill split into equal pills with the same small gap between all of them. Past
+            // a few sessions the pills keep `minPill` and the icon widens (`pillsWidth`).
+            let width = pillsWidth(n)
+            let height = pillHeight
+            let gap = pillGap
             let pill = (width - CGFloat(n - 1) * gap) / CGFloat(n)
             return marks.enumerated().map { index, mark in
                 let x = CGFloat(index) * (pill + gap)
@@ -165,10 +195,10 @@ enum CountLayout {
         case .halo:
             return Quiet(path: ringPath, filled: false, lineWidth: 1.6)
         case .pills:
-            let width = style.contentSize.width
-            let rect = CGRect(x: 0.7, y: 9 - 5.5 + 0.7, width: width - 1.4, height: 11 - 1.4)
+            let width = pillsBaseWidth
+            let rect = CGRect(x: 0.7, y: 9 - pillHeight / 2 + 0.7, width: width - 1.4, height: pillHeight - 1.4)
             return Quiet(
-                path: CGPath(roundedRect: rect, cornerWidth: 4.8, cornerHeight: 4.8, transform: nil), filled: false,
+                path: CGPath(roundedRect: rect, cornerWidth: 5.6, cornerHeight: 5.6, transform: nil), filled: false,
                 lineWidth: 1.3)
         case .galaxy:
             var transform = CGAffineTransform(translationX: 9, y: 9).scaledBy(x: 6.4, y: 6.4)

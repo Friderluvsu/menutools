@@ -28,6 +28,13 @@ enum SessionStatusTone {
         return .idle
     }
 
+    /// An Antigravity live row; `done` is an unchecked finish, shown only once it is at rest.
+    static func antigravity(_ session: AntigravitySession, done: Bool) -> SessionStatusTone {
+        let isRunning = session.status == "running"
+        if done, !session.needsInput, !isRunning { return .ended }
+        return .live(needsInput: session.needsInput, isRunning: isRunning)
+    }
+
     /// List order: needs you, working, unchecked finish, then the quiet rows.
     var rank: Int {
         switch self {
@@ -87,13 +94,16 @@ struct SessionStatusTally: Equatable {
 
     /// A live session whose last run finished and is unchecked counts as ended (blue), like another
     /// app's unchecked Ended row.
-    static func claude(_ sessions: [ClaudeSession], finished: [String: ClaudeFinish] = [:]) -> SessionStatusTally {
+    static func claude(
+        _ sessions: [ClaudeSession], finished: [String: ClaudeFinish] = [:], settling: Set<String> = []
+    ) -> SessionStatusTally {
         var tally = SessionStatusTally()
         for session in sessions {
-            if finished[session.id] != nil, !session.isWorking, !session.needsInput {
+            let working = session.isWorking || settling.contains(session.id)
+            if finished[session.id] != nil, !working, !session.needsInput {
                 tally.add(.ended)
             } else {
-                tally.add(.live(needsInput: session.needsInput, isRunning: session.isWorking))
+                tally.add(.live(needsInput: session.needsInput, isRunning: working))
             }
         }
         return tally
@@ -120,11 +130,15 @@ struct SessionStatusTally: Equatable {
         return tally
     }
 
-    static func antigravity(_ sessions: [AntigravitySession], ended: [AntigravityEndedSession]) -> SessionStatusTally {
+    /// A chat open in agy whose last turn finished unchecked counts as ended, like Claude's Done.
+    static func antigravity(
+        _ sessions: [AntigravitySession], ended: [AntigravityEndedSession],
+        finished: [String: AntigravityFinish] = [:]
+    ) -> SessionStatusTally {
         var tally = SessionStatusTally.ended(
             unchecked: ended.filter { !$0.seen }.count, checked: ended.filter(\.seen).count)
         for session in sessions {
-            tally.add(.live(needsInput: session.needsInput, isRunning: session.status == "running"))
+            tally.add(.antigravity(session, done: finished[session.id] != nil))
         }
         return tally
     }
@@ -303,17 +317,73 @@ private struct SessionQuietToggle: View {
 
 /// Which session drawer is open. Shared by every card so a second click closes the first.
 @MainActor
+enum SessionDetailSection: Hashable {
+    case subagents, shells, details
+}
+
 final class SessionDetailSelection: ObservableObject {
     @Published var openID: String?
+    /// Sections the user folded or unfolded, per row. Kept here rather than in view state because the
+    /// drawer draws its content twice (once hidden, to measure it) and both copies must agree.
+    @Published private var folds: [String: [SessionDetailSection: Bool]] = [:]
+    /// Sections showing every row instead of the first few.
+    @Published private var unlimited: Set<String> = []
+    /// Previews: every section open and unlimited.
+    private let expandsAll: Bool
 
+    /// An `openID` ending in "+all" (previews) also opens every section.
     init(openID: String? = nil) {
-        self.openID = openID
+        if let openID, openID.hasSuffix("+all") {
+            self.openID = String(openID.dropLast(4))
+            expandsAll = true
+        } else {
+            self.openID = openID
+            expandsAll = false
+        }
     }
 
     func toggle(_ id: String) {
         withAnimation(SessionDashboardLayout.detailAnimation) {
             openID = openID == id ? nil : id
         }
+    }
+
+    func isExpanded(_ section: SessionDetailSection, of id: String, fallback: Bool) -> Bool {
+        expandsAll || (folds[id]?[section] ?? fallback)
+    }
+
+    func toggle(_ section: SessionDetailSection, of id: String, fallback: Bool) {
+        let open = isExpanded(section, of: id, fallback: fallback)
+        withAnimation(SessionDashboardLayout.detailAnimation) {
+            folds[id, default: [:]][section] = !open
+        }
+    }
+
+    /// A row chip: opens the drawer on that section, or closes the drawer when it already shows it.
+    func show(_ section: SessionDetailSection, of id: String) {
+        withAnimation(SessionDashboardLayout.detailAnimation) {
+            if openID == id, folds[id]?[section] == true {
+                openID = nil
+            } else {
+                openID = id
+                folds[id, default: [:]][section] = true
+            }
+        }
+    }
+
+    func showsAll(_ section: SessionDetailSection, of id: String) -> Bool {
+        expandsAll || unlimited.contains(Self.key(section, id))
+    }
+
+    func toggleShowsAll(_ section: SessionDetailSection, of id: String) {
+        let key = Self.key(section, id)
+        withAnimation(SessionDashboardLayout.detailAnimation) {
+            if unlimited.remove(key) == nil { unlimited.insert(key) }
+        }
+    }
+
+    private static func key(_ section: SessionDetailSection, _ id: String) -> String {
+        "\(section)|\(id)"
     }
 }
 
@@ -344,6 +414,12 @@ struct AgentLiveRow: View {
     var usage: SessionUsage? = nil
     /// Marks the Done row checked without bringing its window forward.
     var onCheck: (() -> Void)? = nil
+    /// Claude: subagents still running under this session; a chip after the project.
+    var subagents: Int = 0
+    /// Claude: its command shells; a chip after the project and a list in the details.
+    var shells: [ClaudeBackgroundJobs.Shell] = []
+    /// Claude: running and recently ended subagents, listed in the details.
+    var subagentList: [ClaudeSubagents.Subagent] = []
     let onReveal: () -> Void
 
     var body: some View {
@@ -357,6 +433,8 @@ struct AgentLiveRow: View {
                 project: project,
                 uptime: done,
                 badge: usage?.badge,
+                shells: shells,
+                subagentList: subagentList,
                 details: details,
                 fill: SessionStatusTone.ended.rowFill,
                 helpText: tooltip + "\nFinished " + done + "\n" + revealHint,
@@ -374,6 +452,9 @@ struct AgentLiveRow: View {
                 project: project,
                 uptime: uptime,
                 badge: usage?.badge,
+                subagents: subagents,
+                shells: shells,
+                subagentList: subagentList,
                 details: details,
                 fill: tone.rowFill,
                 helpText: tooltip + "\n" + revealHint,
@@ -440,6 +521,10 @@ private struct AgentSessionRow: View {
     let uptime: String?
     /// "~$4.12", "18k tok" or "11% ctx", before the uptime.
     var badge: String? = nil
+    /// Running subagents (Claude); shown as a green chip after the project.
+    var subagents: Int = 0
+    var shells: [ClaudeBackgroundJobs.Shell] = []
+    var subagentList: [ClaudeSubagents.Subagent] = []
     let details: [SessionDetailField]
     let fill: Color
     let helpText: String
@@ -491,7 +576,8 @@ private struct AgentSessionRow: View {
                 }
             }
 
-            SessionDetailDrawer(isOpen: isOpen, fields: details)
+            SessionDetailDrawer(
+                isOpen: isOpen, id: expansionID, fields: details, shells: shells, subagents: subagentList)
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
@@ -517,11 +603,17 @@ private struct AgentSessionRow: View {
                     .lineLimit(1)
                     .fixedSize()
             }
-            if showsProject || uptime != nil || badge != nil {
+            if showsProject || uptime != nil || badge != nil || subagents > 0 || !shells.isEmpty {
                 HStack(spacing: 6) {
                     if showsProject {
                         projectChip
                             .layoutPriority(-1)
+                    }
+                    if subagents > 0 {
+                        subagentChip
+                    }
+                    if !shells.isEmpty {
+                        ShellsChip(shells: shells) { selection.show(.shells, of: expansionID) }
                     }
                     Spacer(minLength: 0)
                     if let badge {
@@ -544,6 +636,42 @@ private struct AgentSessionRow: View {
                 }
             }
         }
+    }
+
+    private var subagentChip: some View {
+        let green = SessionStatusTone.live(needsInput: false, isRunning: true).color
+        return Button {
+            selection.show(.subagents, of: expansionID)
+        } label: {
+            subagentChipLabel(green)
+        }
+        .buttonStyle(.plain)
+        .suppressesFocusRing()
+        .help(subagentHelp)
+        .accessibilityLabel("\(subagents) subagents running. Show them")
+    }
+
+    private var subagentHelp: String {
+        let running = subagentList.filter(\.isRunning)
+        let lines = running.map { "• " + ($0.description.isEmpty ? $0.type : $0.description) }
+        let head = "\(subagents) subagent\(subagents == 1 ? "" : "s") running"
+        return ([head] + lines + ["Click to show them"]).joined(separator: "\n")
+    }
+
+    private func subagentChipLabel(_ green: Color) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 8.5, weight: .bold))
+            Text(verbatim: "\(subagents)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+        }
+        .foregroundStyle(green)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(green.opacity(0.14), in: Capsule())
+        .contentShape(Capsule())
     }
 
     private var showsProject: Bool {
@@ -596,7 +724,10 @@ private struct AgentSessionRow: View {
 /// Grows from the top. The list is measured at full height so the clip can ease open.
 private struct SessionDetailDrawer: View {
     let isOpen: Bool
+    let id: String
     let fields: [SessionDetailField]
+    var shells: [ClaudeBackgroundJobs.Shell] = []
+    var subagents: [ClaudeSubagents.Subagent] = []
     @State private var fullHeight: CGFloat = 0
 
     var body: some View {
@@ -624,8 +755,11 @@ private struct SessionDetailDrawer: View {
             .clipped()
             .onPreferenceChange(DrawerHeightKey.self) { height in
                 guard height > 1, abs(height - fullHeight) > 0.5 else { return }
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
+                // A section folding inside an open drawer eases with it; the first measure and
+                // anything measured while closed land at once.
+                let eases = isOpen && fullHeight > 0
+                var transaction = Transaction(animation: eases ? SessionDashboardLayout.detailAnimation : nil)
+                transaction.disablesAnimations = !eases
                 withTransaction(transaction) { fullHeight = height }
             }
             .animation(SessionDashboardLayout.detailAnimation, value: isOpen)
@@ -633,33 +767,8 @@ private struct SessionDetailDrawer: View {
     }
 
     private var detailList: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(fields) { field in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(field.label)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .frame(width: 58, alignment: .leading)
-                    Text(field.value)
-                        .font(.system(size: 10.5, weight: .medium, design: field.mono ? .monospaced : .default))
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .lineLimit(2)
-                        .truncationMode(field.middle ? .middle : .tail)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
-        .padding(.top, 4)
+        SessionDetailContent(id: id, fields: fields, shells: shells, subagents: subagents)
+            .padding(.top, 5)
     }
 }
 
@@ -677,6 +786,7 @@ enum SessionDetailFields {
             [
                 field("Name", session.name),
                 field("Project", session.project),
+                field("Subagents", session.activeSubagents > 0 ? "\(session.activeSubagents) running" : ""),
             ] + usageFields(usage) + [
                 field("Path", session.shortCwd, mono: true, middle: true),
                 field("Id", session.sessionId, mono: true, middle: true),

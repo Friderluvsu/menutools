@@ -17,9 +17,11 @@ final class TeraxLinkService {
         case .failure(let error):
             return TeraxLinkProtocol.failure(error)
         case .success(.status(let refresh)):
+            app.afterDone.phoneContact()
             if refresh { await refreshAll() }
             return TeraxLinkProtocol.success(status(refreshed: refresh))
         case .success(.action(let action)):
+            if action.isPhoneContact { app.afterDone.phoneContact() }
             if let error = await perform(action) { return TeraxLinkProtocol.failure(error) }
             return TeraxLinkProtocol.success(status())
         }
@@ -66,8 +68,8 @@ final class TeraxLinkService {
             app.afterDone.setWake(on)
         case .alarm:
             app.afterDone.stopAlarm()
-        case .paneFocused(let pid):
-            app.checkSessions(underShell: pid)
+        case .paneSeen(let pid):
+            app.sessionsSeen(underShell: pid)
         }
         return nil
     }
@@ -103,13 +105,15 @@ final class TeraxLinkService {
         for session in claude.sessions {
             let finish = claude.finished[session.id]
             let state: LinkSession.State =
-                session.needsInput ? .input : session.isWorking ? .running : finish != nil ? .done : .idle
+                session.needsInput
+                ? .input : claude.shownWorking(session) ? .running : finish != nil ? .done : .idle
             rows.append(
                 LinkSession(
                     agent: "claude", name: session.name, project: session.project, state: state,
                     detail: session.needsInput ? session.waitingFor : nil,
                     since: (state == .done ? finish?.finishedAt : session.startedAt)?.epochMilliseconds,
-                    badge: claude.usage[session.id]?.badge, pid: session.pid))
+                    badge: claude.usage[session.id]?.badge, pid: session.pid,
+                    jobs: session.backgroundJobs > 0 ? session.backgroundJobs : nil))
         }
         for session in app.cursorSessions.sessions {
             let state: LinkSession.State =
@@ -127,14 +131,18 @@ final class TeraxLinkService {
                     agent: "codex", name: session.name, project: session.project, state: .running, detail: nil,
                     since: session.startedAt?.epochMilliseconds, badge: session.usage?.badge, pid: session.pid))
         }
-        for session in app.antigravitySessions.sessions {
+        let antigravity = app.antigravitySessions
+        for session in antigravity.sessions {
+            let finish = antigravity.finished[session.id]
             let state: LinkSession.State =
-                session.needsInput ? .input : session.status == "running" ? .running : .idle
+                session.needsInput
+                ? .input : session.status == "running" ? .running : finish != nil ? .done : .idle
             rows.append(
                 LinkSession(
                     agent: "antigravity", name: session.name, project: session.project, state: state,
                     detail: session.needsInput ? session.waitingFor : nil,
-                    since: session.startedAt?.epochMilliseconds, badge: nil, pid: session.pid))
+                    since: (state == .done ? finish?.finishedAt : session.startedAt)?.epochMilliseconds, badge: nil,
+                    pid: session.pid))
         }
         for ended in app.cursorSessions.ended {
             rows.append(

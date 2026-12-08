@@ -83,6 +83,12 @@ public final class SMCDriver: @unchecked Sendable {
     
     private var conn: io_connect_t = 0
     private let lock = NSLock()
+    private let tempCacheLock = NSLock()
+    /// Type and size per key, guarded by `lock`.
+    private var keyInfoCache: [String: (size: UInt32, type: String)] = [:]
+    private var cpuTempKeys: [String] = []
+    private var gpuTempKeys: [String]?
+    private var tempCacheCalls = 0
     
     public var isAvailable: Bool { conn != 0 }
     
@@ -142,15 +148,23 @@ public final class SMCDriver: @unchecked Sendable {
         
         var input = SMCParamStruct()
         var output = SMCParamStruct()
-        input.key = fourCharCode(keyStr)
-        input.data8 = 9 // SMC_CMD_READ_KEYINFO
-        
-        guard smcCall(input: &input, output: &output) == kIOReturnSuccess && output.result == 0 else {
-            return nil
+        let size: UInt32
+        let type: String
+        // A key's type and size never change: one SMC call per read instead of two.
+        if let known = keyInfoCache[keyStr] {
+            (size, type) = known
+        } else {
+            input.key = fourCharCode(keyStr)
+            input.data8 = 9 // SMC_CMD_READ_KEYINFO
+
+            guard smcCall(input: &input, output: &output) == kIOReturnSuccess && output.result == 0 else {
+                return nil
+            }
+
+            size = output.dataSize
+            type = stringFromFourCharCode(output.dataType)
+            keyInfoCache[keyStr] = (size, type)
         }
-        
-        let size = output.dataSize
-        let type = stringFromFourCharCode(output.dataType)
         
         input = SMCParamStruct()
         output = SMCParamStruct()
@@ -295,10 +309,21 @@ public final class SMCDriver: @unchecked Sendable {
     /// GPU diode average. Nil when this Mac publishes none of the GPU keys, so a CPU reading is not shown in its place.
     public func readGPUTemperature() -> Double? {
         let keys = ["TG0D", "TG0P", "Tg05", "Tg0D", "Tg0P", "TG0B", "TG0T", "Tg0a", "Tg1a"]
+        tempCacheLock.lock()
+        let cached = gpuTempKeys
+        let rescan = cached == nil || tempCacheCalls % 30 == 0
+        tempCacheLock.unlock()
         var valid: [Double] = []
-        for key in keys {
-            if let temp = readSingleKeyTemperature(key) { valid.append(temp) }
+        var answering: [String] = []
+        for key in (rescan ? keys : (cached ?? [])) {
+            if let temp = readSingleKeyTemperature(key) {
+                valid.append(temp)
+                answering.append(key)
+            }
         }
+        tempCacheLock.lock()
+        gpuTempKeys = answering
+        tempCacheLock.unlock()
         guard !valid.isEmpty else { return nil }
         return valid.reduce(0, +) / Double(valid.count)
     }
@@ -313,12 +338,25 @@ public final class SMCDriver: @unchecked Sendable {
             "Tp09", "Tp0T", "Tp01", "Tp05", "TG0D", "TG0P"
         ]
         
+        // Most of these keys do not exist on a given Mac: after a full scan only the answering keys
+        // are read, with a full rescan every 30th call.
+        tempCacheLock.lock()
+        tempCacheCalls &+= 1
+        let cached = cpuTempKeys
+        let rescan = cached.isEmpty || tempCacheCalls % 30 == 0
+        tempCacheLock.unlock()
         var validTemps: [Double] = []
-        for key in sensorKeys {
+        var answering: [String] = []
+        for key in (rescan ? sensorKeys : cached) {
             if let temp = readSingleKeyTemperature(key) {
                 validTemps.append(temp)
+                answering.append(key)
             }
         }
+        // Nothing answered (e.g. right after wake): an empty cache forces a full scan next call.
+        tempCacheLock.lock()
+        cpuTempKeys = answering
+        tempCacheLock.unlock()
         
         if !validTemps.isEmpty {
             return validTemps.reduce(0.0, +) / Double(validTemps.count)

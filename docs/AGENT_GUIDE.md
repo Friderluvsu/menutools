@@ -162,7 +162,7 @@ Read-only usage for Claude Code, Codex, Antigravity, Cursor. Refresh on panel op
 
 ### Sessions (four managers)
 
-All stay watching after launch: **2 s** (tolerance 0.5 s) when relevant app is live or panel open; **15 s** (4.5 s) otherwise. Menu bar can show a three-segment **session ring** (input / running / unchecked ended). Opening the panel checks nothing; a finished row is checked only by clicking it, its ✓ button, **Mark all checked**, or its notification (Claude also by Terax `paneFocused`). The dashboard Sessions summary border splits across orange, green, and blue by the waiting, running, and unchecked-ended counts, with one traveling light per such session. Already-checked ended rows stay off that border. An ended row shows when it finished in the uptime slot (`just now`, `4m ago`, `2h ago`).
+All stay watching after launch: **2 s** (tolerance 0.5 s) when relevant app is live or panel open; **15 s** (4.5 s) otherwise. Menu bar can show a three-segment **session ring** (input / running / unchecked ended). Opening the panel checks nothing; a finished row is checked only by clicking it, its ✓ button, **Mark all checked**, or its notification (Claude and open Antigravity chats also by Terax `paneSeen`). The dashboard Sessions summary border splits across orange, green, and blue by the waiting, running, and unchecked-ended counts, with one traveling light per such session. Already-checked ended rows stay off that border. An ended row shows when it finished in the uptime slot (`just now`, `4m ago`, `2h ago`).
 
 | Provider | Live source | Ended rows? | Input-needed? |
 |---|---|---|---|

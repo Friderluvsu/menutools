@@ -8,7 +8,7 @@ struct ClaudeSessionsCard: View {
     var stackIndexBase: Int = 0
 
     var body: some View {
-        let tally = SessionStatusTally.claude(manager.sessions, finished: manager.finished)
+        let tally = SessionStatusTally.claude(manager.sessions, finished: manager.finished, settling: manager.settling)
         MacToolsCard(padding: 7) {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 VStack(alignment: .leading, spacing: 4) {
@@ -29,9 +29,9 @@ struct ClaudeSessionsCard: View {
                             AgentLiveRow(
                                 expansionID: "claude:\(session.id)",
                                 name: session.name,
-                                statusTitle: session.statusTitle,
+                                statusTitle: manager.shownWorking(session) ? "Running" : session.statusTitle,
                                 needsInput: session.needsInput,
-                                isRunning: session.isWorking,
+                                isRunning: manager.shownWorking(session),
                                 project: session.project,
                                 uptime: session.uptime(now: context.date),
                                 details: SessionDetailFields.claude(session, usage: manager.usage[session.id]),
@@ -39,7 +39,10 @@ struct ClaudeSessionsCard: View {
                                 revealHint: "Click to show its window",
                                 done: manager.finished[session.id].map { endedAgo($0.finishedAt, now: context.date) },
                                 usage: manager.usage[session.id],
-                                onCheck: { manager.check(session.id) }
+                                onCheck: { manager.check(session.id) },
+                                subagents: session.activeSubagents,
+                                shells: session.shells,
+                                subagentList: session.subagents
                             ) {
                                 manager.reveal(session)
                             }
@@ -51,8 +54,9 @@ struct ClaudeSessionsCard: View {
     }
 
     private func tone(_ session: ClaudeSession) -> SessionStatusTone {
-        if manager.finished[session.id] != nil, !session.isWorking, !session.needsInput { return .ended }
-        return .live(needsInput: session.needsInput, isRunning: session.isWorking)
+        let working = manager.shownWorking(session)
+        if manager.finished[session.id] != nil, !working, !session.needsInput { return .ended }
+        return .live(needsInput: session.needsInput, isRunning: working)
     }
 
     /// Unchecked finishes newest first; the list then orders by state and keeps this order inside one.

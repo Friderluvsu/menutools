@@ -20,9 +20,17 @@ enum TeraxLinkProtocol {
         case wakeWhenDone(on: Bool)
         /// Stop the ringing alarm (`on` false). Starting one is not offered.
         case alarm(on: Bool)
-        /// Terax brought the pane whose shell is `pid` to the front: finished sessions running in it
-        /// count as checked.
-        case paneFocused(pid: Int32)
+        /// Terax marked the finished turn in the pane whose shell is `pid` as seen: finished sessions
+        /// running in it count as checked, including a finish MenuTools registers shortly after.
+        case paneSeen(pid: Int32)
+
+        /// Pane reports come from the desktop, not the phone: they say nothing about anyone listening.
+        var isPhoneContact: Bool {
+            switch self {
+            case .paneSeen: false
+            default: true
+            }
+        }
     }
 
     enum Request: Equatable, Sendable {
@@ -90,9 +98,9 @@ enum TeraxLinkProtocol {
             return toggle().flatMap { on in seconds().map { .awake(on: on, seconds: $0) } }
         case "lid":
             return toggle().flatMap { on in seconds().map { .lid(on: on, seconds: $0) } }
-        case "paneFocused":
+        case "paneSeen":
             guard let pid = params.pid, pid > 1, pid <= Int(Int32.max) else { return .failure(.invalid("missing pid")) }
-            return .success(.paneFocused(pid: Int32(pid)))
+            return .success(.paneSeen(pid: Int32(pid)))
         default:
             return .failure(.invalid("unknown action"))
         }
@@ -172,6 +180,9 @@ struct LinkSession: Encodable, Equatable, Sendable {
     var badge: String?
     /// The agent's process, so Terax can find the terminal it runs in. Never shown on the phone.
     var pid: Int32? = nil
+    /// Background commands the agent is waiting on with its own loop idle (Claude only), so Terax,
+    /// which counts the turn as ended, can show it working. Nil when none.
+    var jobs: Int? = nil
 }
 
 struct LinkStats: Encodable, Equatable, Sendable {

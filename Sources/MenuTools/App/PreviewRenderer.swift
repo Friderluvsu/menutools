@@ -43,7 +43,7 @@ enum PreviewRenderer {
             showAntiSleepPicker: showAntiSleepPicker || CommandLine.arguments.contains("--lid-picker"),
             antiSleepPickerMode: CommandLine.arguments.contains("--lid-picker") ? .lid : .awake,
             openSessionDetail: openSessionDetail,
-            onHeightChange: { reported.value = $0 }
+            onHeightChange: { height, _ in reported.value = height }
         )
         let buildStart = Date()
         let hostingView = NSHostingView(rootView: rootView)
@@ -137,7 +137,7 @@ enum PreviewRenderer {
     /// Count styles show counts instead (see `countColumns`).
     static func renderStatusLights(to outputURL: URL) -> Bool {
         let scale: CGFloat = 6
-        let cell = NSSize(width: 30 * scale, height: 24 * scale)
+        let cell = NSSize(width: 60 * scale, height: 24 * scale)
         let styles = StatusLightStyle.allCases
         let columns = 7
         let size = NSSize(width: cell.width * CGFloat(columns), height: cell.height * CGFloat(styles.count))

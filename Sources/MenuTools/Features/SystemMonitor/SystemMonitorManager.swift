@@ -46,6 +46,8 @@ final class SystemMonitorManager: ObservableObject {
     private var previousTimestamp: Date = Date()
     private var isUpdating: Bool = false
     private var tickCount: Int = 0
+    /// Disk capacity queries wake the purgeable-space cache service; free space moves slowly.
+    private var lastDiskRead: Date?
     private var previousCoreTicks: [Int32] = []
     private var coreLayout: CoreLayout?
     private let processSampler = ProcessSampler()
@@ -207,6 +209,8 @@ final class SystemMonitorManager: ObservableObject {
         // Temperature walks ~36 SMC keys; it moves slowly, so sample it every other tick.
         let readTemperature = tickCount % 2 == 0
         tickCount &+= 1
+        let readDisk = panelOpen && (lastDiskRead.map { Date().timeIntervalSince($0) >= 15 } ?? true)
+        if readDisk { lastDiskRead = Date() }
         let prevTicks = previousCoreTicks
         let knownLayout = coreLayout
         let includeProcesses = samplingProcesses
@@ -334,7 +338,7 @@ final class SystemMonitorManager: ObservableObject {
             let uptime = ProcessInfo.processInfo.systemUptime
             let ranked: ProcessRanking? = includeProcesses ? sampler.sample() : nil
             let gpuProcesses: [ProcessStat]? = includeGPU ? gpuSampler.sample() : nil
-            let disks = DiskSampler.read()
+            let disks: [DiskVolume] = readDisk ? DiskSampler.read() : []
 
             await MainActor.run {
                 [

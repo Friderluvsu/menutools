@@ -38,6 +38,8 @@ enum MenuBarIconStyle: String, CaseIterable, Identifiable {
     case sparkles = "Sparkles"
     case dots = "Dots (Ice style)"
     case chevron = "Chevron (Ice style)"
+    /// Animated (Core Animation in the menu bar, SwiftUI in the header): `TilesIcon`.
+    case tiles = "Tiles"
 
     var id: String { rawValue }
 
@@ -94,8 +96,22 @@ enum MenuBarIconStyle: String, CaseIterable, Identifiable {
             return "ellipsis"
         case .chevron:
             return "chevron.left"
+        case .tiles:
+            return "square.grid.2x2"
         }
     }
+
+    /// Drawn and moved by MenuTools itself (`TilesIcon`), not an SF Symbol image.
+    var isAnimated: Bool { self == .tiles }
+
+    /// Settings picker groups, in menu order.
+    enum Group: String, CaseIterable {
+        case battery = "Battery"
+        case symbols = "Static"
+        case animated = "Animated"
+    }
+
+    var group: Group { isBatteryStyle ? .battery : isAnimated ? .animated : .symbols }
 }
 
 /// Counts behind the menu bar ring. Idle sessions are left out.
@@ -224,6 +240,14 @@ final class AppState: ObservableObject {
 
         ClipboardHUDWindowController.shared.setup(clipboardManager: clipboard)
         if !previewMode {
+            // Background limit warnings run only while an agent session is running or waiting.
+            NotificationCenter.default.publisher(for: .sessionMenuMarksChanged)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    let marks = self.sessionMarks
+                    self.aiLimits.setAgentsActive(marks.inputCount + marks.runningCount > 0)
+                }
+                .store(in: &cancellables)
             systemMonitor.startHistorySampling()
             startTeraxLink()
         }
@@ -296,6 +320,14 @@ final class AppState: ObservableObject {
     /// Which page the panel should show, sent by the status item that was clicked (the Sessions
     /// item opens Sessions, the main icon the dashboard). The panel view listens; nothing observes.
     let panelPageRequests = PassthroughSubject<PanelPage, Never>()
+    /// Sent each time the panel is ordered in; animated header icons play their open motion.
+    let panelOpened = PassthroughSubject<Void, Never>()
+    /// The header's pin: the panel stays open over other apps (clicks elsewhere, focus loss and
+    /// Space switches do not close it). Esc or the status icon close it, and closing unpins.
+    let panelPinned = CurrentValueSubject<Bool, Never>(false)
+    /// True from `showPanel` until `hidePanel`. The prebuilt panel stays mounted while hidden, so
+    /// its repeating animations (the Sessions summary border) stop on this, not on the page alone.
+    let panelVisible = CurrentValueSubject<Bool, Never>(false)
 
     /// Live + ended rows across the four providers. Above this, the dashboard shows a summary.
     var sessionRowCount: Int {
@@ -304,11 +336,12 @@ final class AppState: ObservableObject {
             + antigravitySessions.ended.count
     }
 
-    /// Terax focused the pane whose shell is `shell`: finished sessions under it count as checked.
-    /// Opening the panel never checks anything; only explicit actions do.
+    /// Terax marked the finished turn in the pane whose shell is `shell` as seen: finished sessions
+    /// under it count as checked, and so does a finish under it registered within the next minute
+    /// whose run had started by now. Opening the panel never checks anything; only explicit actions do.
     @discardableResult
-    func checkSessions(underShell shell: pid_t) -> Int {
-        claudeSessions.check(underShell: shell)
+    func sessionsSeen(underShell shell: pid_t, at time: Date = Date()) -> Int {
+        claudeSessions.seen(underShell: shell, at: time) + antigravitySessions.seen(underShell: shell, at: time)
     }
 
     /// Menu bar ring. A session that is waiting counts as input, not also as running.
@@ -322,7 +355,7 @@ final class AppState: ObservableObject {
             }
         }
         for session in claudeSessions.sessions {
-            add(needsInput: session.needsInput, isRunning: session.isWorking)
+            add(needsInput: session.needsInput, isRunning: claudeSessions.shownWorking(session))
         }
         for session in cursorSessions.sessions {
             add(needsInput: session.needsInput, isRunning: session.status == "running")
@@ -336,7 +369,7 @@ final class AppState: ObservableObject {
         marks.endedCount =
             claudeSessions.finished.values.filter { !$0.seen }.count
             + cursorSessions.ended.filter { !$0.seen }.count + codexSessions.ended.filter { !$0.seen }.count
-            + antigravitySessions.ended.filter { !$0.seen }.count
+            + antigravitySessions.ended.filter { !$0.seen }.count + antigravitySessions.finished.count
         return marks
     }
 

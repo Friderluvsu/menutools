@@ -39,6 +39,8 @@ Everything is read-only and needs no extra login. MenuTools never refreshes or w
 
 **Labels.** `Session` (five-hour), `Week`, then either `Week Opus` / `Week Sonnet` or `Week <model name>`. Enterprise adds `Included` and `Spend` when the consumer windows are empty (or alongside them when usage credits are on).
 
+**Card row.** Each provider row shows up to three of its most constrained windows, in their original order. Two sit side by side (label and percent over a bar and the reset). Three (Claude's Session, Week and Week <model>; Cursor's Included, Auto and API) stack as one line each, with aligned columns: label, bar, percent, reset. The tooltip lists every window.
+
 **Plan.** `rateLimitTier` containing `max_20x` → `MAX 20×`; `max_5x` → `MAX 5×`; otherwise `subscriptionType` in uppercase.
 
 ## Codex
@@ -84,7 +86,7 @@ The binary is the first executable of `~/.local/bin/agent`, `/opt/homebrew/bin/a
 
 `subscriptionTier` is the plan: `pro` → `PRO`, `pro_plus` / `pro+` → `PRO+`, `ultra` → `ULTRA`, `free` / `hobby` → `FREE`, `business` / `team` → `TEAM`, anything else uppercased. No plan is `Login expired — run agent login`. **Run** opens Terminal on `agent login`.
 
-`usage` fields, each 0–100: `totalPercentUsed` → **Included**, `autoPercentUsed` → **Auto**, `apiPercentUsed` → **API**, `onDemandPercentUsed` → **On-demand** (omitted when there is no spend cap). The card shows the two fullest. `billingCycleEnd` is unix milliseconds and is the reset for every window. A missing `usage` object, or `usage.error`, is `Couldn't read Cursor usage`. The hook matches this CLI build's `about` command text; a CLI update that rewrites that text fails the same way until the hook is updated.
+`usage` fields, each 0–100: `totalPercentUsed` → **Included**, `autoPercentUsed` → **Auto**, `apiPercentUsed` → **API**, `onDemandPercentUsed` → **On-demand** (omitted when there is no spend cap). The card shows the three fullest, one line each. `billingCycleEnd` is unix milliseconds and is the reset for every window. A missing `usage` object, or `usage.error`, is `Couldn't read Cursor usage`. The hook matches this CLI build's `about` command text; a CLI update that rewrites that text fails the same way until the hook is updated.
 
 ## Cache, stale and rollover
 
@@ -134,3 +136,12 @@ The Run button (`openLoginTerminal`) writes a temp `.command` file, opens it in 
 ## Diagnostics
 
 `MenuTools --ai-limits-diagnose` prints one line per check: Keychain scan result, service names, token presence and expiry in minutes, IDE running, agy path, whether the Cursor CLI is installed (no email), per-provider status and windows, and cache age. No token or secret is printed, but the Keychain secret is read in-process for Claude and Antigravity. Run it only when the user asks.
+
+## Warnings
+
+`AILimitWarnings` (`AILimitWarnings.swift`) posts a notification when a window passes 80% and again at 95%. Switch: `AILimitsManager.warningsEnabled` (UserDefaults `AILimitWarnings`, default on).
+
+- Checked after each successful fresh fetch of an enabled provider (not cached, stale or rolled-over data). Every window is checked, dollar pools included.
+- State per window (provider + label): highest level announced and the window's reset time, saved in UserDefaults `AILimitWarningsState`. A jump from under 80 past 95 posts only the 95 one. The level clears when the percent falls under 80, or when the reset time moves more than 10 min later or has passed, so the next window warns again.
+- Title `Claude Code 5h limit at 82%`, body `Resets in 1h 20m` when the reset is known. Sound `Chimes.notificationSound(.warning)`. Request id `ai-limit-<provider>-<window>-<threshold>`, so a repeat replaces the earlier one. Goes through `Alerts.post` (silent in Rest mode).
+- Background refresh: with warnings on, the panel closed and at least one agent session running or waiting (`AppState` feeds `setAgentsActive` from `sessionMenuMarksChanged`), a timer refreshes the enabled providers every 10 min (tolerance 60 s, common run-loop mode). It does not exist otherwise. Per-provider back-off and the 120 s staleness check still apply.

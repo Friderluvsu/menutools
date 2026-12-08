@@ -131,3 +131,16 @@ Measured with `--panel-open-diagnose` (case E is this path):
 | `after_ms` (after the first frame) | 25–106 ms: fan SMC read 5–73 ms, Codex process walk 9–12 ms, Cursor up to 32 ms, Antigravity up to 17 ms | 7–11 ms (mostly the key change) |
 
 The scans after the first frame still stalled the page fades, which SwiftUI animates on the main thread. Codex, Cursor and Antigravity now read on background work for timer ticks and the panel opening; the fan read has its own queue. What remains is SwiftUI's own update of the mounted page stack (dashboard, Sessions, Settings), about 30–45 ms per page switch, and the key change re-checking an `NSSlider` in hidden Settings (5–13 ms, after the first frame).
+
+## Idle CPU with many live sessions (2026-11-30)
+
+Reported as a general "make it smooth" audit. With 16 live Claude sessions (4 running), Cursor and two Antigravity chats, the panel closed, the app averaged about 7% CPU (17.5 CPU minutes in 4 h 12 min). `sample` showed the 2 s watch ticks, not the main thread: Claude session load (re-decoding every session file, `attributesOfItem` on every subagent meta: `lstat` + `getxattr`), a full `proc_pidpath` walk of ~800 processes per CLI query per tick, transcript usage listing and stat'ing every subagent transcript of every session, Cursor re-parsing the `composerHeaders` blob of a 6 GB `state.vscdb` every 10 s while unchanged, `DiskSampler.read` on every history tick (wakes the CacheDelete purgeable-space service) and ~36 SMC temperature keys at two SMC calls each.
+
+| Steady state, panel closed | Before | After |
+| --- | --- | --- |
+| CPU (`ps` time over 2 min) | ~7% | ~1.9% |
+| Our code in a 15 s `sample` | ~1,100 ms | ~250 ms |
+
+Fixes: mtime caches for session files and subagent folder listings, plain `stat`; per-pid verdict cache in `ProcessLookup` (new pids only, matches re-verified, full walk every 30 s); subagent transcripts read only while the session is busy; Cursor scan reused without expiry while no chat is live and the file is unchanged; disk read only while the panel is open (15 s); answering SMC keys and key info cached. What remains is mostly the documented 2 s watch itself and the GPU counter (~8 ms per tick).
+
+Memory: physical footprint about 94 MB with this many sessions, steady across readings; `heap` shows mostly the prebuilt SwiftUI graph (dashboard, Sessions page, six Settings pages; ~8.7k `.help` style elements). Message ids in transcript usage are now 64-bit hashes instead of strings.

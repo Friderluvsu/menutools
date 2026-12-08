@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Panel root. Holds only page / picker / toast state and does not observe AppState:
@@ -6,7 +7,8 @@ import SwiftUI
 /// The panel is sized to the reported content height (no scrolling on the dashboard).
 struct PopoverContentView: View {
     let appState: AppState
-    var onHeightChange: (@MainActor (CGFloat) -> Void)?
+    /// Natural height, and which page it belongs to: true Sessions, false the dashboard, nil Settings or a stat page.
+    var onHeightChange: (@MainActor (CGFloat, Bool?) -> Void)?
     @State private var copiedNotice: String?
     @State private var toastToken = 0
     @State private var showSettings: Bool
@@ -40,7 +42,7 @@ struct PopoverContentView: View {
         showAntiSleepPicker: Bool = false,
         antiSleepPickerMode: AntiSleepManager.Mode = .awake,
         openSessionDetail: String? = nil,
-        onHeightChange: (@MainActor (CGFloat) -> Void)? = nil
+        onHeightChange: (@MainActor (CGFloat, Bool?) -> Void)? = nil
     ) {
         self.appState = appState
         self.onHeightChange = onHeightChange
@@ -108,7 +110,9 @@ struct PopoverContentView: View {
         }
         .modifier(PanelFrame())
         .onPreferenceChange(PanelHeightKey.self) { height in
-            MainActor.assumeIsolated { onHeightChange?(height) }
+            MainActor.assumeIsolated {
+                onHeightChange?(height, showSettings || showStat ? nil : showSessions)
+            }
         }
         .onAppear {
             if showSessions {
@@ -185,21 +189,25 @@ struct PopoverContentView: View {
 
     private var sessionCrossfade: some View {
         ZStack(alignment: .top) {
-            DashboardView(
-                appState: appState,
-                toast: showToast,
-                openAntiSleepPicker: { mode in
-                    antiSleepPickerMode = mode
-                    showAntiSleepPicker = true
-                },
-                openFanPicker: { openStat(.fan) },
-                openSessions: { openSessions() },
-                openStat: openStat
-            )
+            DashboardOnScreenHost(
+                panelVisible: appState.panelVisible,
+                onPage: !showSessions && !showStat && !showSettings
+            ) {
+                DashboardView(
+                    appState: appState,
+                    toast: showToast,
+                    openAntiSleepPicker: { mode in
+                        antiSleepPickerMode = mode
+                        showAntiSleepPicker = true
+                    },
+                    openFanPicker: { openStat(.fan) },
+                    openSessions: { openSessions() },
+                    openStat: openStat
+                )
+            }
             .padding(MacToolsTheme.outerPadding)
             .fixedSize(horizontal: false, vertical: true)
             .reportsSessionPageHeight("dashboard")
-            .environment(\.dashboardOnScreen, !showSessions && !showStat && !showSettings)
             .opacity(1 - max(sessionsOpacity, statOpacity))
             .animation(SessionDashboardLayout.pageAnimation, value: sessionsOpacity)
             .animation(SessionDashboardLayout.pageAnimation, value: statOpacity)
@@ -437,6 +445,32 @@ struct PopoverContentView: View {
     }
 }
 
+/// Sets `dashboardOnScreen`: the dashboard is the page shown and the panel is open. The prebuilt panel
+/// stays mounted while closed, and the Sessions summary border's endless rotation kept running in the
+/// hidden window. Holds the open state itself, so an open or close re-renders only the views that read
+/// the value, not the root or the dashboard sections.
+private struct DashboardOnScreenHost<Content: View>: View {
+    let panelVisible: CurrentValueSubject<Bool, Never>
+    let onPage: Bool
+    let content: Content
+    @State private var panelOpen: Bool
+
+    init(panelVisible: CurrentValueSubject<Bool, Never>, onPage: Bool, @ViewBuilder content: () -> Content) {
+        self.panelVisible = panelVisible
+        self.onPage = onPage
+        self.content = content()
+        _panelOpen = State(initialValue: panelVisible.value)
+    }
+
+    var body: some View {
+        content
+            .environment(\.dashboardOnScreen, onPage && panelOpen)
+            .onReceive(panelVisible.removeDuplicates()) { open in
+                if panelOpen != open { panelOpen = open }
+            }
+    }
+}
+
 // MARK: - Header
 
 /// Title + system actions as icon buttons. Follows only the icon style (not all of AppState, which
@@ -444,20 +478,21 @@ struct PopoverContentView: View {
 private struct PanelHeader: View {
     @Environment(\.appTheme) private var theme
     let appState: AppState
-    @State private var iconSymbol: String?
+    @State private var iconStyle: MenuBarIconStyle?
+    @State private var openToken = 0
     @ObservedObject var systemUtils: SystemUtilsManager
     let isSettings: Bool
     let isSessions: Bool
     var statTitle: String?
     let onTrailing: () -> Void
     @State private var secretTaps: [Date] = []
+    @State private var pinned = false
 
     private var showsBack: Bool { isSettings || isSessions || statTitle != nil }
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: iconSymbol ?? appState.menuBarIconStyle.symbolName)
-                .font(.system(size: 11, weight: .regular))
+            headerIcon
                 .foregroundStyle(theme.isFeatured ? AnyShapeStyle(.secondary) : AnyShapeStyle(theme.accent))
                 .frame(width: 22, height: 22)
                 .background(theme.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: theme.radius(6)))
@@ -483,6 +518,13 @@ private struct PanelHeader: View {
                 .transition(.opacity)
             }
             HeaderIconButton(
+                symbol: pinned ? "pin.fill" : "pin",
+                help: pinned ? "Unpin" : "Pin: stay open on top",
+                active: pinned
+            ) {
+                appState.panelPinned.send(!pinned)
+            }
+            HeaderIconButton(
                 symbol: showsBack ? "xmark" : "gearshape",
                 help: showsBack ? "Back" : "Settings",
                 action: onTrailing
@@ -492,7 +534,24 @@ private struct PanelHeader: View {
         .padding(.horizontal, MacToolsTheme.outerPadding + 2)
         .frame(height: 34)
         .onReceive(appState.$menuBarIconStyle.removeDuplicates()) { style in
-            if iconSymbol != style.symbolName { iconSymbol = style.symbolName }
+            if iconStyle != style { iconStyle = style }
+        }
+        .onReceive(appState.panelPinned.removeDuplicates()) { value in
+            if pinned != value { pinned = value }
+        }
+        // Only an animated icon listens to the panel opening, so a static one re-renders nothing.
+        .onReceive((iconStyle ?? appState.menuBarIconStyle).isAnimated ? appState.panelOpened.eraseToAnyPublisher() : Empty().eraseToAnyPublisher()) {
+            openToken &+= 1
+        }
+    }
+
+    @ViewBuilder private var headerIcon: some View {
+        let style = iconStyle ?? appState.menuBarIconStyle
+        if style == .tiles {
+            TilesGlyph(side: 12, openToken: openToken)
+        } else {
+            Image(systemName: style.symbolName)
+                .font(.system(size: 11, weight: .regular))
         }
     }
 
@@ -539,13 +598,15 @@ private struct HeaderIconButton: View {
     @Environment(\.appTheme) private var theme
     let symbol: String
     let help: String
+    /// Lit in the theme accent (the pin while on).
+    var active = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(active ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.secondary))
                 .frame(width: 24, height: 22)
                 .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(6)))
                 .contentShape(Rectangle())
@@ -616,6 +677,8 @@ private struct DashboardView: View {
                     WakeWhenDoneToggle(afterDone: appState.afterDone)
                 }
             }
+        case .layouts:
+            LayoutPresetsStrip()
         case .converter:
             ConverterCard(converter: appState.converter)
         case .shelf:

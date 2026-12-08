@@ -13,9 +13,22 @@ final class AILimitsManager: ObservableObject {
     var isRefreshing: Bool { !refreshing.isEmpty }
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var enabledProviders: Set<AIProvider>
+    /// Notify at 80% and 95% of a window. Also turns on the background refresh (see `backgroundTimer`).
+    @Published var warningsEnabled: Bool {
+        didSet {
+            guard warningsEnabled != oldValue else { return }
+            UserDefaults.standard.set(warningsEnabled, forKey: "AILimitWarnings")
+            updateBackgroundTimer()
+        }
+    }
 
     private let previewMode: Bool
     private var timer: Timer?
+    /// Panel closed, warnings on, an agent running or waiting: refresh every 10 min. Exists only then.
+    private var backgroundTimer: Timer?
+    private var panelMonitoring = false
+    private var agentsActive = false
+    private let warnings = AILimitWarnings()
     private var cache: [AIProvider: AILimitsCache.Entry] = [:]
     private var lastAttempt: [AIProvider: Date] = [:]
     /// Soft back-off after errors: skipped by background polls, ignored by the refresh button.
@@ -26,6 +39,7 @@ final class AILimitsManager: ObservableObject {
 
     private static let staleInterval: TimeInterval = 120
     private static let backgroundInterval: TimeInterval = 300
+    private static let warningInterval: TimeInterval = 600
     /// Even the refresh button never hits the same provider more often than this.
     private static let minimumGap: TimeInterval = 10
     /// Data older than this (e.g. Codex session-log fallback) is shown as cached.
@@ -34,6 +48,7 @@ final class AILimitsManager: ObservableObject {
     init(previewMode: Bool = false) {
         self.previewMode = previewMode
         enabledProviders = Set(AIProvider.allCases.filter(\.isEnabled))
+        warningsEnabled = UserDefaults.standard.object(forKey: "AILimitWarnings") as? Bool ?? true
         if previewMode {
             usage = Self.sampleUsage
             return
@@ -85,6 +100,8 @@ final class AILimitsManager: ObservableObject {
     /// Called when the panel opens: refresh if stale and keep refreshing while visible.
     func startMonitoring() {
         guard !previewMode else { return }
+        panelMonitoring = true
+        updateBackgroundTimer()
         Task { await refresh(force: false) }
         timer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: Self.backgroundInterval, repeats: true) { [weak self] _ in
@@ -97,6 +114,31 @@ final class AILimitsManager: ObservableObject {
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        panelMonitoring = false
+        updateBackgroundTimer()
+    }
+
+    /// From `AppState` on every session change: true while any agent session is running or waiting.
+    func setAgentsActive(_ active: Bool) {
+        guard agentsActive != active else { return }
+        agentsActive = active
+        updateBackgroundTimer()
+    }
+
+    private func updateBackgroundTimer() {
+        let wanted = !previewMode && warningsEnabled && !panelMonitoring && agentsActive
+        guard wanted != (backgroundTimer != nil) else { return }
+        if !wanted {
+            backgroundTimer?.invalidate()
+            backgroundTimer = nil
+            return
+        }
+        let timer = Timer(timeInterval: Self.warningInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refresh(force: false) }
+        }
+        timer.tolerance = 60
+        RunLoop.main.add(timer, forMode: .common)
+        backgroundTimer = timer
     }
 
     /// `force` = user pressed refresh: skips the staleness check and soft back-off, never a 429 block.
@@ -166,7 +208,10 @@ final class AILimitsManager: ObservableObject {
             usage[provider] = fresh
             cache[provider] = AILimitsCache.Entry(
                 plan: fresh.plan, windows: fresh.windows, fetchedAt: fresh.fetchedAt, blockedUntil: nil)
-            if !fresh.isStale { lastRefresh = now }
+            if !fresh.isStale {
+                lastRefresh = now
+                if warningsEnabled, enabledProviders.contains(provider) { warnings.check(fresh, now: now) }
+            }
         } else if let previous, previousHasWindows {
             // Fetch failed (expired login, offline, rate limit…): keep the last good numbers, marked stale.
             usage[provider] = AIProviderUsage(
@@ -255,7 +300,10 @@ final class AILimitsManager: ObservableObject {
             .cursor: AIProviderUsage(
                 provider: .cursor, plan: "PRO",
                 windows: [
+                    // Three windows: the compact three-cell row.
                     AIUsageWindow(label: "Included", usedFraction: 0.42, resetsAt: now.addingTimeInterval(12 * 86400)),
+                    AIUsageWindow(label: "Auto", usedFraction: 0.18, resetsAt: now.addingTimeInterval(12 * 86400)),
+                    AIUsageWindow(label: "API", usedFraction: 0.83, resetsAt: now.addingTimeInterval(15 * 3600 + 1620)),
                 ],
                 status: .ok, fetchedAt: now),
         ]

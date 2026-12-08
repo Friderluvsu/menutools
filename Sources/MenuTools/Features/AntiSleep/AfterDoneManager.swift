@@ -32,12 +32,22 @@ final class AfterDoneManager: ObservableObject {
     nonisolated static let wakeSettle: TimeInterval = 20
     nonisolated static let alarmLimit: TimeInterval = 3 * 60
     nonisolated static let alarmInterval: TimeInterval = 1.6
-    nonisolated static let alarmSound = "Glass"
+    /// Input in the first seconds of the alarm is not someone stopping it: ending Rest mode lights
+    /// the display by declaring user activity, which resets the HID idle time.
+    nonisolated static let alarmInputGrace: TimeInterval = 3
+    /// A phone that asked for the status this recently is listening: Terax polls every 5 s while a
+    /// switch is armed and a phone holds a push subscription.
+    nonisolated static let phoneWindow: TimeInterval = 20
 
     private unowned let app: AppState
     private let previewMode: Bool
     private var tick: DispatchSourceTimer?
     private var alarmTimer: DispatchSourceTimer?
+    private let alarmPlayer = AlarmPlayer()
+    /// The alarm rings only on the phone (Rest mode with a phone listening).
+    private var alarmPhoneOnly = false
+    /// Last status request or action from Terax's phone access.
+    private var lastPhoneContact: Date?
     /// When the "done" state began. Nil while something is busy.
     private var doneSince: Date?
     /// When each input-needed session was first seen waiting, by provider-qualified id.
@@ -74,6 +84,15 @@ final class AfterDoneManager: ObservableObject {
         wakeArmed = on
         if !on { stopAlarm() }
         armedChanged()
+    }
+
+    /// A phone asked through the Terax link (status or action; not the desktop's pane focus).
+    func phoneContact() {
+        lastPhoneContact = Date()
+    }
+
+    var phoneListening: Bool {
+        lastPhoneContact.map { Date().timeIntervalSince($0) < Self.phoneWindow } ?? false
     }
 
     /// Panel open: whoever opened it is here, so the alarm has done its job.
@@ -232,10 +251,14 @@ final class AfterDoneManager: ObservableObject {
 
     private func startAlarm(stuck: Int) {
         guard !previewMode, !alarmOn else { return }
+        // Rest mode with a phone listening: only the phone rings. Without one nobody would hear the
+        // alarm, so Rest mode ends (display on, alerts allowed) and the Mac rings.
+        if app.restMode.isOn && !phoneListening { app.restMode.stop(wakeDisplay: true) }
+        alarmPhoneOnly = app.restMode.isOn
         alarmOn = true
         alarmSince = Date()
         notify(stuck: stuck)
-        // Rest mode keeps the Mac silent; the phone still rings through the link.
+        if !alarmPhoneOnly { alarmPlayer.start() }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: Self.alarmInterval, leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
@@ -247,19 +270,23 @@ final class AfterDoneManager: ObservableObject {
 
     private func alarmTick() {
         guard alarmOn, let since = alarmSince else { return }
-        if Date().timeIntervalSince(since) >= Self.alarmLimit
-            || RestModeManager.secondsSinceLocalInput() < Self.alarmInterval
+        let elapsed = Date().timeIntervalSince(since)
+        let sinceInput = RestModeManager.secondsSinceLocalInput()
+        if elapsed >= Self.alarmLimit
+            || sinceInput < min(Self.alarmInterval, elapsed - Self.alarmInputGrace)
         {
             stopAlarm()
             return
         }
-        if !Alerts.silenced { NSSound(named: NSSound.Name(Self.alarmSound))?.play() }
+        if !alarmPhoneOnly && !Alerts.silenced { alarmPlayer.tick(elapsed: elapsed) }
     }
 
     func stopAlarm() {
         guard alarmOn else { return }
         alarmTimer?.cancel()
         alarmTimer = nil
+        alarmPlayer.stop()
+        alarmPhoneOnly = false
         alarmOn = false
         alarmSince = nil
     }

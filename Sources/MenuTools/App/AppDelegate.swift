@@ -61,15 +61,16 @@ private final class ZeroBlinkStatusBarButton: NSStatusBarButton {
         AppDelegate.sharedInstance?.statusButtonHover(false, button: self)
     }
 
-    /// Keeps the live status lights over the image slot (left of any title).
+    /// Keeps the live status lights and the animated Tiles icon over the image slot (left of any title).
     override func layout() {
         super.layout()
-        guard let lights = subviews.first(where: { $0 is StatusLightsView }) else { return }
         let slot = (cell as? NSButtonCell)?.imageRect(forBounds: bounds) ?? bounds
-        let size = lights.frame.size
-        lights.frame = NSRect(
-            x: (slot.midX - size.width / 2).rounded(), y: (slot.midY - size.height / 2).rounded(),
-            width: size.width, height: size.height)
+        for live in subviews where live is StatusLightsView || live is TilesIconView {
+            let size = live.frame.size
+            live.frame = NSRect(
+                x: (slot.midX - size.width / 2).rounded(), y: (slot.midY - size.height / 2).rounded(),
+                width: size.width, height: size.height)
+        }
     }
 
     // Spring-loaded: dragging files over the icon opens the panel; the drop itself happens inside the panel.
@@ -166,11 +167,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelClosedAt: TimeInterval = 0
     /// Counts opens, so a deferred post-open refresh runs only for the open that scheduled it.
     private var panelOpenToken = 0
+    /// The animated Tiles icon on the main status button, while that style is the static icon shown.
+    private var tilesIcon: TilesIconView?
+    /// Session counts the Tiles icon last saw; a change moves its filled tile.
+    private var lastTilesCounts: [Int]?
     /// Natural content height reported by SwiftUI; the panel fits it exactly (no scrolling).
     private var panelContentHeight: CGFloat = MacToolsTheme.popoverHeight
     /// Last measured height of the page each status item opens (true: Sessions). The hidden panel is
     /// sized to it before the layout, so a page switch lays the SwiftUI tree out once, not twice.
     private var requestedPageHeights: [Bool: CGFloat] = [:]
+    /// The content's last reported natural height (`PanelHeightKey`), whatever the panel was sized to.
+    private var lastReportedHeight: CGFloat?
     /// Screen Y of the panel's top edge, captured when the panel is shown. Height changes
     /// keep this value so the window never slides toward the menu bar.
     private var anchoredPanelTop: CGFloat?
@@ -271,11 +278,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusItemIcon()
             }
             .store(in: &cancellables)
-        // Awake / Closed-lid symbols and countdowns in the menu bar title.
-        appState.antiSleep.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateStatusItemTitle() }
-            .store(in: &cancellables)
+        // Switch symbols and countdowns in the menu bar title (Awake, Closed-lid, Rest, Low Power,
+        // Sleep / Wake when done). Received a turn later, after the published value is stored.
+        Publishers.MergeMany(
+            appState.antiSleep.objectWillChange.eraseToAnyPublisher(),
+            appState.restMode.objectWillChange.eraseToAnyPublisher(),
+            appState.afterDone.objectWillChange.eraseToAnyPublisher(),
+            appState.battery.$isLowPowerMode.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            MenuBarItemsStore.shared.$onlyOn.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.updateStatusItemTitle() }
+        .store(in: &cancellables)
 
         // Session refreshes post this after the new rows are stored. objectWillChange fires in willSet,
         // which can paint the previous marks and then skip the real change until the panel opens.
@@ -304,6 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateStatusItemIcon()
+                // Rows are built only while the card is up; every manager posts on every refresh.
                 if let self { self.sessionPeek.refresh(self.appState?.sessionPeek ?? []) }
             }
         }
@@ -390,7 +405,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appState: self.appState,
                 showSessions: showSessions,
                 showStat: launchStat,
-                onHeightChange: { [weak self] height in self?.panelContentHeightChanged(height) }
+                onHeightChange: { [weak self] height, sessionsPage in
+                    self?.panelContentHeightChanged(height, sessionsPage: sessionsPage)
+                }
             )
         )
         // The panel frame is driven by panelContentHeightChanged, not by hosting-view constraints.
@@ -403,6 +420,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .removeDuplicates()
             .sink { [weak panel] name in panel?.appearance = name.flatMap(NSAppearance.init(named:)) }
             .store(in: &cancellables)
+        // Pinned: an ordinary floating window that follows every Space, so menus and Spotlight still
+        // open above it. Unpinned: the menu-like level it opens at.
+        appState.panelPinned
+            .removeDuplicates()
+            .sink { [weak panel] pinned in
+                panel?.level = pinned ? .floating : .popUpMenu
+                panel?.collectionBehavior =
+                    pinned ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.moveToActiveSpace, .fullScreenAuxiliary]
+            }
+            .store(in: &cancellables)
 
         if let existing = resignObserver {
             NotificationCenter.default.removeObserver(existing)
@@ -414,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self = self else { return }
-                guard !self.shouldIgnoreOutsideEvent() else { return }
+                guard !self.isPinned, !self.shouldIgnoreOutsideEvent() else { return }
                 // Button held (e.g. picking up a file in Finder): decide on mouse up, once we know if it is a drag.
                 if NSEvent.pressedMouseButtons & 1 != 0 {
                     if !self.outsidePressActive { self.beginOutsidePress() }
@@ -459,8 +486,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Re-fit the panel when the content grows or shrinks (converter tasks, settings, pickers), keeping its top edge.
-    private func panelContentHeightChanged(_ height: CGFloat) {
-        guard height > 1, abs(height - panelContentHeight) >= 0.5 else { return }
+    /// Every report also refreshes that page's remembered height: an open presizes the hidden panel
+    /// to it, and SwiftUI reports only changes, so a height saved only at open time went stale when rows
+    /// were added while the panel was open, and the next open cropped the page top and bottom.
+    private func panelContentHeightChanged(_ height: CGFloat, sessionsPage: Bool?) {
+        guard height > 1 else { return }
+        lastReportedHeight = height
+        if let sessionsPage { requestedPageHeights[sessionsPage] = height }
+        guard abs(height - panelContentHeight) >= 0.5 else { return }
         panelContentHeight = height
         guard panel?.isVisible == true else { return }
         // Same turn as the SwiftUI layout. Waiting a frame lets the new content draw
@@ -506,16 +539,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `activate: false` shows the panel without taking focus, so an in-flight drag session is not disturbed.
     /// `anchor` is the item the panel opens under; the Sessions item opens the Sessions page, the
     /// main icon the dashboard.
-    func showPanel(activate: Bool = true, anchor: NSStatusItem? = nil) {
+    /// `keepPage`: reopen on the page that was showing (after a file chooser closed the panel), with no
+    /// page request, which would otherwise close Settings when the Sessions item exists.
+    func showPanel(activate: Bool = true, anchor: NSStatusItem? = nil, keepPage: Bool = false) {
         PanelOpenDiagnose.begin()
         sessionPeek.hide()
         PanelOpenDiagnose.measure("willShow") { appState?.onPopoverWillShow() }
+        if appState?.panelVisible.value == false { appState?.panelVisible.send(true) }
         let anchor = anchor ?? statusItem!
         let sessions = sessionsItem != nil && anchor === sessionsItem
         panelAnchor = anchor
         if panel == nil {
             PanelOpenDiagnose.measure("setup") { setupPanel(showSessions: sessions) }
-        } else if sessionsItem != nil {
+        } else if sessionsItem != nil, !keepPage {
             // Before the layout below, so the height measured is the requested page's.
             PanelOpenDiagnose.measure("page") { appState?.panelPageRequests.send(sessions ? .sessions : .dashboard) }
             if let height = requestedPageHeights[sessions], abs(height - panelContentHeight) >= 0.5 {
@@ -526,7 +562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         anchoredPanelTop = nil
         PanelOpenDiagnose.measure("layout") { panel?.contentView?.layoutSubtreeIfNeeded() }
-        if sessionsItem != nil { requestedPageHeights[sessions] = panelContentHeight }
+        if sessionsItem != nil, !keepPage, requestedPageHeights[sessions] == nil {
+            requestedPageHeights[sessions] = panelContentHeight
+        }
         PanelOpenDiagnose.measure("position") { updatePanelPosition() }
         panelShownAt = ProcessInfo.processInfo.systemUptime
         isPanelOpen = true
@@ -534,6 +572,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if sessionRingEnabled, sessionsItem == nil || sessions {
             PanelOpenDiagnose.measure("lights") { statusLights?.playOpen() }
         }
+        // The Tiles icon moves for its own item's click, as the lights do for theirs.
+        if let tilesIcon, !tilesIcon.isHidden, !sessions, iconMotion { tilesIcon.playOpen() }
+        appState?.panelOpened.send()
         // On screen this turn, under 1 ms. Becoming key re-lays out the SwiftUI tree (60–90 ms with
         // the dashboard showing), so that and the scans follow once this turn's frame is committed.
         PanelOpenDiagnose.measure("order") { panel?.orderFrontRegardless() }
@@ -544,6 +585,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let token = panelOpenToken
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isPanelOpen, token == self.panelOpenToken else { return }
+            // Safety net: by now the page switch has laid out and reported. A presize that matched no
+            // report (unchanged content sends none) would leave the content clipped top and bottom.
+            if let reported = self.lastReportedHeight, abs(reported - self.panelContentHeight) >= 0.5 {
+                self.panelContentHeight = reported
+                self.updatePanelPosition()
+            }
             PanelOpenDiagnose.begin()
             if activate {
                 PanelOpenDiagnose.measure("key") {
@@ -571,7 +618,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Brings the panel back after a modal (e.g. the converter's file chooser) closed it via resign-key.
     func reopenPanelIfHidden() {
         guard panel?.isVisible != true else { return }
-        showPanel()
+        // Same item and page as before: Settings (alarm sound, layout app pickers) stays open.
+        let anchor = sessionsItem != nil && panelAnchor === sessionsItem ? sessionsItem : statusItem
+        showPanel(anchor: anchor, keepPage: true)
     }
 
     func statusButtonDragEntered(_ button: NSStatusBarButton) {
@@ -593,8 +642,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outsidePressActive = false
         stopOutsideClickMonitor()
         if panel.isVisible { panel.orderOut(nil) }
+        if appState?.panelVisible.value == true { appState?.panelVisible.send(false) }
+        if isPinned { appState?.panelPinned.send(false) }
         appState?.onPopoverDidClose()
     }
+
+    /// The header's pin is on: only Esc and the status icon close the panel.
+    private var isPinned: Bool { appState?.panelPinned.value == true }
 
     @objc func togglePanel(_ sender: AnyObject?) {
         let item = (sender as? NSStatusBarButton).map(item(of:)) ?? statusItem!
@@ -646,6 +700,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleOutsideMouse(_ type: NSEvent.EventType) {
+        if isPinned {
+            outsidePressActive = false
+            return
+        }
         switch type {
         case .leftMouseDown:
             outsidePressActive = false
@@ -704,10 +762,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if sessionRingEnabled {
             updateSessionRingIcon(button: button, state: state)
             // The Sessions item carries the lights; the main icon stays static, with no alert dot.
-            if sessionsItem != nil { updateLegacyStatusItemIcon(alertDot: false) }
+            if sessionsItem != nil {
+                updateLegacyStatusItemIcon(alertDot: false)
+            } else {
+                hideTilesIcon()
+            }
             return
         }
         updateLegacyStatusItemIcon()
+    }
+
+    private var iconMotion: Bool {
+        StatusLightSettings.shared.animations && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// Animated Tiles as the main item's icon: a transparent placeholder sizes the item and the
+    /// layer view draws over it. A change in the session counts moves the filled tile.
+    private func showTilesIcon(button: NSStatusBarButton, state: AppState, alert: Bool, isDark: Bool) {
+        let tiles: TilesIconView
+        if let tilesIcon, tilesIcon.superview === button {
+            tiles = tilesIcon
+        } else {
+            tilesIcon?.removeFromSuperview()
+            tiles = TilesIconView()
+            button.addSubview(tiles)
+            tilesIcon = tiles
+            lastTilesCounts = nil
+        }
+        let wasHidden = tiles.isHidden
+        tiles.isHidden = false
+        tiles.setDark(isDark)
+        tiles.setAlert(alert)
+        if currentIconStyle != .tiles || wasHidden || button.image?.size != TilesIconView.canvas {
+            let placeholder = NSImage(size: TilesIconView.canvas)
+            placeholder.isTemplate = true
+            placeholder.accessibilityDescription = "MenuTools"
+            button.image = placeholder
+            button.needsLayout = true
+        }
+        let marks = state.sessionMarks
+        let counts = [marks.inputCount, marks.runningCount, marks.endedCount]
+        if let last = lastTilesCounts, last != counts {
+            tiles.hop(to: TilesIcon.advance(), animated: iconMotion)
+        }
+        lastTilesCounts = counts
+    }
+
+    private func hideTilesIcon() {
+        guard let tilesIcon, !tilesIcon.isHidden else { return }
+        tilesIcon.isHidden = true
+        lastTilesCounts = nil
     }
 
     /// Switching between the colour lights and the static icon. Both paths cache what they drew last,
@@ -747,6 +851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateLegacyStatusItemIcon(alertDot: Bool = true) {
         guard let button = statusItem.button, let state = appState else { return }
         let style = state.menuBarIconStyle
+        if style != .tiles { hideTilesIcon() }
 
         if style.isBatteryStyle {
             let pct = state.battery.percentage
@@ -857,6 +962,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastDarkMode = isDarkMode
                 lastSessionAlert = alert
             }
+        } else if style == .tiles {
+            let alert = alertDot && state.hasSessionAlert
+            let isDarkMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            showTilesIcon(button: button, state: state, alert: alert, isDark: isDarkMode)
+            currentIconStyle = style
+            lastSessionAlert = alert
+            lastDarkMode = isDarkMode
         } else {
             let alert = alertDot && state.hasSessionAlert
             let isDarkMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -901,7 +1013,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Menu bar items beside the icon (Settings → General → Menu bar). Rebuilt only when the pieces change.
     private func updateStatusItemTitle() {
         guard let button = statusItem.button, let state = appState else { return }
-        let segments = state.menuBarSegments(MenuBarItemsStore.shared.ordered)
+        let store = MenuBarItemsStore.shared
+        let segments = state.menuBarSegments(store.ordered, onlyOn: store.onlyOn)
         guard segments != lastTitleSegments else { return }
         lastTitleSegments = segments
         if segments.isEmpty {
@@ -943,6 +1056,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Synchronous: the process exits right after this returns, so no Task would ever run.
         appState?.antiSleep.prepareForTermination()
+        // A ringing alarm may have raised the volume; put it back.
+        appState?.afterDone.stopAlarm()
         appState?.mouse.prepareForTermination()
         appState?.stopTeraxLink()
     }

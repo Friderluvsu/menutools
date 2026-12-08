@@ -11,6 +11,9 @@ final class ClaudeSessionsManager: ObservableObject {
     /// session id (pid). Cleared when the row is checked, the session starts working again or its
     /// process exits.
     @Published private(set) var finished: [String: ClaudeFinish] = [:]
+    /// Sessions idle inside the hold after a run that worked: not a finish yet, so every view keeps
+    /// them running until the finish lands (or the hold ends without one), never idle in between.
+    @Published private(set) var settling: Set<String> = []
     /// Tokens and estimated cost per live session (keyed by pid), summed from its transcript on
     /// background ticks. Empty until the first background read.
     @Published private(set) var usage: [String: SessionUsage] = [:]
@@ -40,8 +43,10 @@ final class ClaudeSessionsManager: ObservableObject {
     /// Bumped by every synchronous load, so an older background load that lands later is dropped.
     private var loadGeneration = 0
     private var usageLoading = false
+    /// Recent Terax `paneSeen` reports, newest per shell, kept `TeraxPaneSeen.memory`. In memory only.
+    private var seenShells: [pid_t: Date] = [:]
 
-    /// A run shorter than this finishing is not announced (quick replies).
+    /// A run shorter than this is marked Done but not announced (quick replies).
     private static let minimumRun: TimeInterval = 10
     /// Idle must hold this long, so a brief idle between steps is not a finish.
     private static let idleHold: TimeInterval = 3
@@ -57,6 +62,7 @@ final class ClaudeSessionsManager: ObservableObject {
                 finished[last.id] = ClaudeFinish(finishedAt: Date().addingTimeInterval(-90), ranFor: 240, seen: false)
             }
             if let first = sessions.first { usage[first.id] = .claudeSample }
+            if let busy = sessions.first(where: { !$0.subagents.isEmpty }) { usage[busy.id] = .claudeSample }
             return
         }
         loadInputWatch()
@@ -103,8 +109,10 @@ final class ClaudeSessionsManager: ObservableObject {
     @discardableResult
     func check(underShell shell: pid_t, parent: (pid_t) -> pid_t? = ProcessLookup.parentPid) -> Int {
         guard !previewMode else { return 0 }
-        let ids = sessions.filter { finished[$0.id] != nil && ProcessLookup.descends($0.pid, from: shell, parent: parent) }
-            .map(\.id)
+        let ids = sessions.filter {
+            finished[$0.id] != nil && TeraxPaneSeen.runs($0.pid, under: shell, parent: parent)
+        }
+        .map(\.id)
         guard !ids.isEmpty else { return 0 }
         for id in ids { finished[id] = nil }
         saveInputWatch()
@@ -112,10 +120,26 @@ final class ClaudeSessionsManager: ObservableObject {
         return ids.count
     }
 
+    /// Terax saw the finished turn in the pane whose shell is `shell`: checks the finishes under it
+    /// and remembers the report, so a finish registered after it for a run already going by `time`
+    /// is born checked. Returns how many were checked now.
+    @discardableResult
+    func seen(underShell shell: pid_t, at time: Date) -> Int {
+        guard !previewMode else { return 0 }
+        seenShells = TeraxPaneSeen.remember(seenShells, shell: shell, at: time)
+        return check(underShell: shell)
+    }
+
     /// Brings forward the terminal (or other app) that owns this Claude process. Checks its finish.
+    /// Working as every view shows it: generating, or idle inside the hold that decides a finish.
+    func shownWorking(_ session: ClaudeSession) -> Bool {
+        session.isWorking || settling.contains(session.id)
+    }
+
     func reveal(_ session: ClaudeSession) {
         let state: TeraxReveal.State =
-            session.needsInput ? .input : session.isWorking ? .running : finished[session.id] != nil ? .done : .idle
+            session.needsInput
+            ? .input : shownWorking(session) ? .running : finished[session.id] != nil ? .done : .idle
         AppWindowFocus.revealTerminal(for: session.pid, state: state)
         check(session.id)
     }
@@ -223,6 +247,7 @@ final class ClaudeSessionsManager: ObservableObject {
         workedRuns.formIntersection(liveIDs)
         restoredRuns.formIntersection(liveIDs)
         idleSince = idleSince.filter { liveIDs.contains($0.key) }
+        if !seenShells.isEmpty { seenShells = TeraxPaneSeen.pruned(seenShells, now: now) }
         var fresh: [(ClaudeSession, ClaudeFinish)] = []
         for session in live {
             let id = session.id
@@ -259,12 +284,18 @@ final class ClaudeSessionsManager: ObservableObject {
             // A restored run may have worked before the relaunch; otherwise only real work counts.
             guard workedRuns.remove(id) != nil || restored else { continue }
             let ranFor = idleStart.timeIntervalSince(start)
-            guard restored || ranFor >= Self.minimumRun else { continue }
+            // Terax already reported this turn seen (it often does before the idle hold ends).
+            let seen = TeraxPaneSeen.bornChecked(
+                pid: session.pid, runStart: start, seen: seenShells, now: now,
+                descends: { ProcessLookup.descends($0, from: $1) })
+            if seen { continue }
             let finish = ClaudeFinish(finishedAt: idleStart, ranFor: restored ? -1 : ranFor, seen: false)
             nextFinished[id] = finish
-            fresh.append((session, finish))
+            if restored || ranFor >= Self.minimumRun { fresh.append((session, finish)) }
         }
         if nextFinished != finished { finished = nextFinished }
+        let nextSettling = Set(idleSince.keys.filter { runningSince[$0] != nil && workedRuns.contains($0) })
+        if nextSettling != settling { settling = nextSettling }
         if !fresh.isEmpty {
             ensureNotificationPermission()
             for (session, finish) in fresh { notifyFinished(session, finish) }
@@ -278,7 +309,7 @@ final class ClaudeSessionsManager: ObservableObject {
         let project = item.project
         let place = project.isEmpty || project == "—" ? item.name : "\(item.name) · \(project)"
         content.body = finish.ranFor < 0 ? place : "\(place) · ran \(ClaudeFinish.duration(finish.ranFor))"
-        content.sound = .default
+        content.sound = Chimes.notificationSound(.done)
         content.userInfo = [SessionNotificationRouter.sessionKey: "claude:\(item.id)"]
         let request = UNNotificationRequest(
             identifier: "claude-finished-\(item.id)-\(Int(finish.finishedAt.timeIntervalSince1970))",
@@ -297,7 +328,7 @@ final class ClaudeSessionsManager: ObservableObject {
         content.title = "Claude needs input"
         let project = item.project
         content.body = project.isEmpty || project == "—" ? item.name : "\(item.name) · \(project)"
-        content.sound = .default
+        content.sound = Chimes.notificationSound(.input)
         let request = UNNotificationRequest(identifier: "claude-input-\(item.id)", content: content, trigger: nil)
         Alerts.post(request)
     }

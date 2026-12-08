@@ -6,6 +6,10 @@ import SwiftUI
 final class AntigravitySessionsManager: ObservableObject {
     @Published private(set) var sessions: [AntigravitySession] = []
     @Published private(set) var ended: [AntigravityEndedSession] = []
+    /// Chats still open in agy whose last turn finished and that are not checked yet, keyed by
+    /// conversation id. Their live row shows Done. Cleared when checked, when the chat runs again or
+    /// when it is no longer open.
+    @Published private(set) var finished: [String: AntigravityFinish] = [:]
 
     private let previewMode: Bool
     private var timer: Timer?
@@ -17,13 +21,22 @@ final class AntigravitySessionsManager: ObservableObject {
     private var loading = false
     private var refreshAgain = false
     private var loadGeneration = 0
+    /// When MenuTools first saw each tracked chat running in its current run. In memory only.
+    private var runStarted: [String: Date] = [:]
+    /// Recent Terax `paneSeen` reports, newest per shell, kept `TeraxPaneSeen.memory`. In memory only.
+    private var seenShells: [pid_t: Date] = [:]
     /// Every scan runs here, the synchronous ones too: the scan keeps static caches.
     private static let scanQueue = DispatchQueue(label: "MenuTools.AntigravityScan", qos: .utility)
 
     private static let fastInterval: TimeInterval = 2
     private static let idleInterval: TimeInterval = 15
 
-    var hasUnseenEnded: Bool { ended.contains { !$0.seen } }
+    var hasUnseenEnded: Bool { !finished.isEmpty || ended.contains { !$0.seen } }
+
+    /// The live row is a Done row: its last turn finished unchecked and it is at rest.
+    func isDone(_ session: AntigravitySession) -> Bool {
+        finished[session.id] != nil && !session.needsInput && session.status != "running"
+    }
 
     init(previewMode: Bool = false) {
         self.previewMode = previewMode
@@ -64,8 +77,11 @@ final class AntigravitySessionsManager: ObservableObject {
         NotificationCenter.default.post(name: .sessionMenuMarksChanged, object: nil)
     }
 
+    /// Brings forward the terminal or window of this chat. Checks its finish.
     func reveal(_ session: AntigravitySession) {
-        if let pid = session.pid, TeraxReveal.reveal(pid: pid, state: session.needsInput ? .input : nil) {
+        defer { check(session.id) }
+        let state: TeraxReveal.State? = session.needsInput ? .input : isDone(session) ? .done : nil
+        if let pid = session.pid, TeraxReveal.reveal(pid: pid, state: state) {
             return
         }
         AppWindowFocus.reveal(
@@ -136,6 +152,11 @@ final class AntigravitySessionsManager: ObservableObject {
         }
         if live != sessions { sessions = live }
         guard scan.appRunning else {
+            // No agy and no IDE: no chat is open, so no Done row is left to show.
+            if !finished.isEmpty {
+                finished = [:]
+                save()
+            }
             reschedule()
             return
         }
@@ -152,12 +173,16 @@ final class AntigravitySessionsManager: ObservableObject {
             changed = true
         }
         let openIDs = Set(live.map(\.id))
+        var nextFinished = AntigravityFinish.kept(self.finished, open: openIDs, running: liveIDs)
+        let now = Date()
+        if !seenShells.isEmpty { seenShells = TeraxPaneSeen.pruned(seenShells, now: now) }
         var finished: [AntigravityEndedSession] = []
         var finishedOpen: [AntigravityEndedSession] = []
         for (id, tracked) in tracking {
             guard let fact = byID[id] else { continue }
             let isRunning = fact.running || liveIDs.contains(id)
             if isRunning {
+                if runStarted[id] == nil { runStarted[id] = now }
                 if fact != tracked {
                     var updated = fact
                     updated.running = true
@@ -166,6 +191,7 @@ final class AntigravitySessionsManager: ObservableObject {
                 }
             } else {
                 tracking.removeValue(forKey: id)
+                let runStart = runStarted.removeValue(forKey: id)
                 changed = true
                 guard !ended.contains(where: { $0.id == id }) else { continue }
                 let item = AntigravityEndedSession(
@@ -174,11 +200,17 @@ final class AntigravitySessionsManager: ObservableObject {
                     project: fact.project,
                     cwd: fact.cwd.isEmpty ? tracked.cwd : fact.cwd,
                     subtitle: fact.subtitle.isEmpty ? tracked.subtitle : fact.subtitle,
-                    endedAt: Date(),
+                    endedAt: now,
                     seen: false
                 )
-                // Still open in agy: its own row shows it at rest, so only the notification goes out.
+                // Still open in agy: its own row turns Done until checked, as Claude's does. A turn
+                // Terax already reported seen is born checked and nobody needs telling.
                 if openIDs.contains(id) {
+                    let seen = TeraxPaneSeen.bornChecked(
+                        pid: live.first { $0.id == id }?.pid, runStart: runStart, seen: seenShells, now: now,
+                        descends: { ProcessLookup.descends($0, from: $1) })
+                    guard !seen else { continue }
+                    nextFinished[id] = AntigravityFinish(finishedAt: item.endedAt)
                     finishedOpen.append(item)
                 } else {
                     finished.append(item)
@@ -192,6 +224,7 @@ final class AntigravitySessionsManager: ObservableObject {
             )
             var activeFact = baseFact
             activeFact.running = true
+            if runStarted[session.id] == nil { runStarted[session.id] = now }
             if tracking[session.id] != activeFact {
                 tracking[session.id] = activeFact
                 changed = true
@@ -201,6 +234,11 @@ final class AntigravitySessionsManager: ObservableObject {
             ended.append(contentsOf: finished)
             changed = true
         }
+        if nextFinished != self.finished {
+            self.finished = nextFinished
+            changed = true
+        }
+        runStarted = runStarted.filter { tracking[$0.key] != nil }
         if !finished.isEmpty || !finishedOpen.isEmpty {
             SessionNotifier.ensurePermission()
             for item in finished + finishedOpen { notify(item) }
@@ -210,25 +248,65 @@ final class AntigravitySessionsManager: ObservableObject {
         reschedule()
     }
 
-    /// The user dealt with this ended row (its click, its ✓, its notification). It turns grey and
-    /// folds away with the quiet rows; dismissing removes it.
+    /// The user dealt with this finish (its click, its ✓, its notification, its Terax pane focused).
+    /// A Done live row goes back to idle; an ended row turns grey and folds away with the quiet rows,
+    /// and dismissing removes it.
     func check(_ id: String) {
-        guard !previewMode, let index = ended.firstIndex(where: { $0.id == id }), !ended[index].seen else { return }
-        ended[index].seen = true
+        guard !previewMode else { return }
+        var changed = finished.removeValue(forKey: id) != nil
+        if let index = ended.firstIndex(where: { $0.id == id && !$0.seen }) {
+            ended[index].seen = true
+            changed = true
+        }
+        guard changed else { return }
         save()
         NotificationCenter.default.post(name: .sessionMenuMarksChanged, object: nil)
     }
 
     func checkAll() {
         guard !previewMode, hasUnseenEnded else { return }
+        finished = [:]
         for index in ended.indices { ended[index].seen = true }
         save()
         NotificationCenter.default.post(name: .sessionMenuMarksChanged, object: nil)
     }
 
-    /// From a "finished" notification click.
+    /// Terax focused the pane whose shell is `shell`: every Done chat whose agy runs under it is
+    /// checked. Returns how many were.
+    @discardableResult
+    func check(underShell shell: pid_t, parent: (pid_t) -> pid_t? = ProcessLookup.parentPid) -> Int {
+        guard !previewMode else { return 0 }
+        let ids = sessions.filter {
+            finished[$0.id] != nil && TeraxPaneSeen.runs($0.pid, under: shell, parent: parent)
+        }
+        .map(\.id)
+        guard !ids.isEmpty else { return 0 }
+        for id in ids { finished[id] = nil }
+        save()
+        NotificationCenter.default.post(name: .sessionMenuMarksChanged, object: nil)
+        return ids.count
+    }
+
+    /// Terax saw the finished turn in the pane whose shell is `shell`: checks the Done chats under it
+    /// and remembers the report, so a turn already running by `time` that finishes after it is born
+    /// checked. Returns how many were checked now.
+    @discardableResult
+    func seen(underShell shell: pid_t, at time: Date) -> Int {
+        guard !previewMode else { return 0 }
+        seenShells = TeraxPaneSeen.remember(seenShells, shell: shell, at: time)
+        return check(underShell: shell)
+    }
+
+    /// From a "finished" notification click: the open chat's own row when it is Done, else its
+    /// ended row.
     func revealEnded(id: String) {
-        if let item = ended.first(where: { $0.id == id }) { revealEnded(item) }
+        if finished[id] != nil, let session = sessions.first(where: { $0.id == id }) {
+            reveal(session)
+        } else if let item = ended.first(where: { $0.id == id }) {
+            revealEnded(item)
+        } else {
+            check(id)
+        }
     }
 
     /// Returns true when the set of waiting chats changed. Does not save.
@@ -247,7 +325,7 @@ final class AntigravitySessionsManager: ObservableObject {
 
     private func notifyInput(_ item: AntigravitySession) {
         SessionNotifier.post(
-            title: "Antigravity needs input", name: item.name, project: item.project, identifier: "agy-input-\(item.id)")
+            title: "Antigravity needs input", name: item.name, project: item.project, identifier: "agy-input-\(item.id)", event: .input)
     }
 
     private func notify(_ item: AntigravityEndedSession) {
@@ -270,10 +348,12 @@ final class AntigravitySessionsManager: ObservableObject {
         tracking = Dictionary(file.tracking.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         ended = file.ended
         awaitingInput = Set(file.awaitingInput)
+        finished = file.finished
     }
 
     private func save() {
-        let file = WatchFile(tracking: Array(tracking.values), ended: ended, awaitingInput: Array(awaitingInput))
+        let file = WatchFile(
+            tracking: Array(tracking.values), ended: ended, awaitingInput: Array(awaitingInput), finished: finished)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
         guard let data = try? encoder.encode(file) else { return }
@@ -287,11 +367,16 @@ private struct WatchFile: Codable {
     var tracking: [AntigravityFact]
     var ended: [AntigravityEndedSession]
     var awaitingInput: [String]
+    var finished: [String: AntigravityFinish]
 
-    init(tracking: [AntigravityFact], ended: [AntigravityEndedSession], awaitingInput: [String]) {
+    init(
+        tracking: [AntigravityFact], ended: [AntigravityEndedSession], awaitingInput: [String],
+        finished: [String: AntigravityFinish]
+    ) {
         self.tracking = tracking
         self.ended = ended
         self.awaitingInput = awaitingInput
+        self.finished = finished
     }
 
     init(from decoder: Decoder) throws {
@@ -299,6 +384,7 @@ private struct WatchFile: Codable {
         tracking = try container.decode([AntigravityFact].self, forKey: .tracking)
         ended = try container.decode([AntigravityEndedSession].self, forKey: .ended)
         awaitingInput = try container.decodeIfPresent([String].self, forKey: .awaitingInput) ?? []
+        finished = try container.decodeIfPresent([String: AntigravityFinish].self, forKey: .finished) ?? [:]
     }
 
     func encode(to encoder: Encoder) throws {
@@ -306,9 +392,22 @@ private struct WatchFile: Codable {
         try container.encode(tracking, forKey: .tracking)
         try container.encode(ended, forKey: .ended)
         try container.encode(awaitingInput, forKey: .awaitingInput)
+        try container.encode(finished, forKey: .finished)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tracking, ended, awaitingInput
+        case tracking, ended, awaitingInput, finished
+    }
+}
+
+/// A chat still open in agy whose last turn finished, not checked yet.
+struct AntigravityFinish: Codable, Equatable, Sendable {
+    var finishedAt: Date
+
+    /// Done marks that still stand: the chat is open and has not started a new turn.
+    static func kept(
+        _ finished: [String: AntigravityFinish], open: Set<String>, running: Set<String>
+    ) -> [String: AntigravityFinish] {
+        finished.filter { open.contains($0.key) && !running.contains($0.key) }
     }
 }

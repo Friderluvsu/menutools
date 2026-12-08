@@ -8,8 +8,8 @@ struct AntigravitySession: Identifiable, Equatable, Sendable {
     let project: String
     let cwd: String
     let subtitle: String
-    let status: String
-    let waitingFor: String?
+    var status: String
+    var waitingFor: String?
     let startedAt: Date?
     /// The `agy` process of this conversation, when one runs in its folder. Nil for the IDE.
     var pid: pid_t? = nil
@@ -122,7 +122,8 @@ enum AntigravitySessionFiles {
             }
             found = true
             guard let read = read(url, signature: signature) else { return (true, nil, nil) }
-            live += read.live
+            let root = url.deletingLastPathComponent()
+            live += read.live.map { withWaitingStep($0, root: root) }
             idle += read.idle
             facts += read.facts
         }
@@ -231,6 +232,35 @@ enum AntigravitySessionFiles {
         return (live, idle, facts)
     }
 
+    /// A question, permission or review prompt leaves the summary at RUNNING. The chat's own
+    /// database (`conversations/<id>.db`) marks that step with status 9 until the user answers.
+    /// Checked only for live chats the summary calls running; cached on that file's signature.
+    private static func withWaitingStep(_ session: AntigravitySession, root: URL) -> AntigravitySession {
+        guard session.waitingFor == nil, session.status == "running" else { return session }
+        let path = root.appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent(session.id + ".db").path
+        guard let signature = fileSignature(path) else { return session }
+        let waiting: Bool
+        if let cached = stepWaits[path], cached.signature == signature {
+            waiting = cached.waiting
+        } else {
+            let db = AntigravitySummaryDB(path: path)
+            guard db.open() else { return session }
+            defer { db.close() }
+            guard let read = db.hasWaitingStep() else { return session }
+            waiting = read
+            if stepWaits.count > 40 { stepWaits.removeAll() }
+            stepWaits[path] = (signature, waiting)
+        }
+        guard waiting else { return session }
+        var session = session
+        session.status = "waiting"
+        session.waitingFor = "input needed"
+        return session
+    }
+
+    private static var stepWaits: [String: (signature: [Double], waiting: Bool)] = [:]
+
     private static var lastScans:
         [String: (
             signature: [Double], live: [AntigravitySession], idle: [AntigravitySession], facts: [AntigravityFact]
@@ -314,6 +344,26 @@ private final class AntigravitySummaryDB {
     func close() {
         if let db { sqlite3_close(db) }
         db = nil
+    }
+
+    /// For a chat database (`conversations/<id>.db`): a step waits on the user (status 9) among the
+    /// newest few, and nothing after it is generating (8) or running a tool (2). Other statuses seen:
+    /// 3 done, 6 failed, 7 stopped. Old steps can stay at 2 or 9 forever, hence the window. Nil on a failed read.
+    func hasWaitingStep() -> Bool? {
+        guard let db else { return nil }
+        let sql = """
+            SELECT w, m, (SELECT count(*) FROM steps WHERE idx > w AND status IN (2, 8))
+            FROM (SELECT (SELECT max(idx) FROM steps WHERE status = 9) AS w, (SELECT max(idx) FROM steps) AS m)
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return false }
+        let waitingIndex = sqlite3_column_int64(statement, 0)
+        let lastIndex = sqlite3_column_int64(statement, 1)
+        let busyAfter = sqlite3_column_int64(statement, 2)
+        return waitingIndex >= lastIndex - 8 && busyAfter == 0
     }
 
     func rows() -> [AntigravityRow]? {
