@@ -162,6 +162,18 @@ enum TeraxLinkDiagnose {
             ),
             ("unknown run start not born checked", !born(700, runStart: nil, seen: seen, now: registered)),
             (
+                "seen just before the idle: born checked",
+                TeraxPaneSeen.bornChecked(
+                    pid: 700, runStart: t.addingTimeInterval(-60), idleStart: t.addingTimeInterval(3), seen: seen,
+                    now: registered, descends: descends)
+            ),
+            (
+                "seen mid-run, idle 30 s later: not born checked",
+                !TeraxPaneSeen.bornChecked(
+                    pid: 700, runStart: t.addingTimeInterval(-60), idleStart: t.addingTimeInterval(30), seen: seen,
+                    now: t.addingTimeInterval(33), descends: descends)
+            ),
+            (
                 "remembered seens pruned after 60 s",
                 TeraxPaneSeen.pruned(seen, now: t.addingTimeInterval(61)).isEmpty
                     && TeraxPaneSeen.pruned(seen, now: t.addingTimeInterval(60)) == seen

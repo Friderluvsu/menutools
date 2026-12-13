@@ -2,13 +2,15 @@ import AppKit
 import SwiftUI
 
 /// Command shells of a Claude row: a terminal icon with the count, plus the ports when any listen.
-/// Green while one of them is a running command; grey when only servers are left.
+/// Green while one of them is a command Claude waits on; grey when only servers, watchers or
+/// detached processes are left.
 struct ShellsChip: View {
     let shells: [ClaudeBackgroundJobs.Shell]
     let onOpen: () -> Void
 
     var body: some View {
-        let color = shells.contains { !$0.isServer } ? SessionStatusTone.running.color : Color.secondary
+        let now = Date()
+        let color = shells.contains { $0.countsAsJob(now: now) } ? SessionStatusTone.running.color : Color.secondary
         let ports = shells.flatMap(\.ports)
         Button(action: onOpen) {
             HStack(spacing: 3) {
@@ -39,7 +41,7 @@ struct ShellsChip: View {
     private var help: String {
         let lines = shells.map { shell in
             let ports = shell.portsText.map { "  " + $0 } ?? ""
-            return "$ " + String(shell.command.prefix(80)) + ports
+            return "$ " + String(shell.displayCommand.prefix(80)) + ports
         }
         return (lines + ["Click to show the shells"]).joined(separator: "\n")
     }
@@ -56,7 +58,8 @@ struct ShellSection: View {
 
     var body: some View {
         let expanded = selection.isExpanded(.shells, of: id, fallback: false)
-        let jobs = shells.filter { !$0.isServer }.count
+        let now = Date()
+        let jobs = shells.filter { $0.countsAsJob(now: now) }.count
         let ports = shells.flatMap(\.ports)
         DetailSectionBox(
             icon: "terminal",
@@ -71,7 +74,7 @@ struct ShellSection: View {
                 }
                 if ports.count > 2 { DetailPill(text: "+\(ports.count - 2)", color: .accentColor) }
                 if !expanded, jobs == 0, ports.isEmpty, let first = shells.first {
-                    Text(verbatim: first.command)
+                    Text(verbatim: first.displayCommand)
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -84,7 +87,9 @@ struct ShellSection: View {
     private var rows: some View {
         let showsAll = selection.showsAll(.shells, of: id)
         let visible = showsAll ? shells : Array(shells.prefix(Self.shownAtFirst))
-        return TimelineView(.periodic(from: .now, by: 15)) { context in
+        // Ages read in seconds for the first minute, then in minutes.
+        let young = visible.contains { ($0.startedAt.map { -$0.timeIntervalSinceNow } ?? .infinity) < 60 }
+        return TimelineView(.periodic(from: .now, by: young ? 1 : 5)) { context in
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(visible) { ShellRow(shell: $0, now: context.date) }
                 if shells.count > Self.shownAtFirst {
@@ -108,10 +113,14 @@ private struct ShellRow: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: shell.isServer ? "network" : "circle.fill")
                         .font(.system(size: shell.isServer ? 9 : 5.5, weight: .semibold))
-                        .foregroundStyle(shell.isServer ? Color.accentColor : SessionStatusTone.running.color)
+                        .foregroundStyle(
+                            shell.isServer
+                                ? Color.accentColor
+                                : shell.countsAsJob(now: now) ? SessionStatusTone.running.color : Color.secondary
+                        )
                         .frame(width: 10, height: 12)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(verbatim: shell.command)
+                        Text(verbatim: shell.displayCommand)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.primary.opacity(0.9))
                             .lineLimit(2)
@@ -174,12 +183,20 @@ private struct ShellRow: View {
     }
 
     private var meta: String {
-        [shell.program, shell.age(now: now)].compactMap { $0 }.joined(separator: " · ")
+        [
+            shell.program, shell.age(now: now), shell.detached ? "detached" : nil,
+            !shell.isServer && shell.isWatcher ? "watching" : nil,
+        ].compactMap { $0 }
+            .joined(separator: " · ")
     }
 
     private var help: String {
         let action = shell.outputPath != nil ? "Click to view what it prints" : "Its output is not in a file"
-        return "$ " + shell.command + "\n" + action
+        var note = shell.detached ? "\nIts shell has exited; it keeps running on its own" : ""
+        if !shell.isServer, !shell.countsAsJob(now: now) {
+            note += "\nClaude is not waiting for it to end"
+        }
+        return "$ " + shell.command + note + "\n" + action
     }
 
     private func openOutput() {
@@ -275,9 +292,12 @@ private struct ShellOutputView: View {
                 .lineLimit(4)
                 .textSelection(.enabled)
             HStack(spacing: 8) {
-                Text(verbatim: [shell.program, shell.portsText, "pid \(shell.pid)"].compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                Text(
+                    verbatim: [shell.program, shell.portsText, "pid \(shell.pid)"].compactMap { $0 }.joined(
+                        separator: " · ")
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
                 Spacer()
                 ForEach(shell.ports, id: \.self) { port in
                     Button(String(":\(port)"), systemImage: "safari") { ShellActions.openPort(port) }

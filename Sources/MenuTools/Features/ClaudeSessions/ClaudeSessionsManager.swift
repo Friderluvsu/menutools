@@ -45,6 +45,10 @@ final class ClaudeSessionsManager: ObservableObject {
     private var usageLoading = false
     /// Recent Terax `paneSeen` reports, newest per shell, kept `TeraxPaneSeen.memory`. In memory only.
     private var seenShells: [pid_t: Date] = [:]
+    /// The process start each pid's state belongs to (epoch seconds). Ids are pids, so a later
+    /// Claude with a reused pid must not inherit a saved Done, wait or run.
+    private var starts: [String: Double] = [:]
+    private var loadedOnce = false
 
     /// A run shorter than this is marked Done but not announced (quick replies).
     private static let minimumRun: TimeInterval = 10
@@ -73,13 +77,26 @@ final class ClaudeSessionsManager: ObservableObject {
     func startMonitoring() {
         guard !previewMode else { return }
         panelOpen = true
-        refresh()
+        // Only the very first read is synchronous (the first layout needs rows); later opens show
+        // the last read at once and refresh off the main thread.
+        refresh(inBackground: loadedOnce)
     }
 
     /// Re-reads the session files now, for a Terax refresh. Changes nothing the panel shows as seen.
     func refreshNow() {
         guard !previewMode else { return }
         refresh()
+    }
+
+    /// The same read, off the main thread, for a Terax `refresh` that awaits it.
+    func refreshNowInBackground() async {
+        guard !previewMode else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let loaded = await Task.detached(priority: .userInitiated) { ClaudeSessionFiles.load() }.value
+        // A newer synchronous read landed meanwhile; it already holds this or later state.
+        guard generation == loadGeneration else { return }
+        apply(loaded)
     }
 
     /// Panel closed. The watcher and a slower timer stay, so a later wait still reaches the menu bar.
@@ -132,6 +149,11 @@ final class ClaudeSessionsManager: ObservableObject {
 
     /// Brings forward the terminal (or other app) that owns this Claude process. Checks its finish.
     /// Working as every view shows it: generating, or idle inside the hold that decides a finish.
+    /// When the session's current run began (working, or waiting on the user mid-run).
+    func runStart(_ id: String) -> Date? {
+        runningSince[id]
+    }
+
     func shownWorking(_ session: ClaudeSession) -> Bool {
         session.isWorking || settling.contains(session.id)
     }
@@ -140,7 +162,11 @@ final class ClaudeSessionsManager: ObservableObject {
         let state: TeraxReveal.State =
             session.needsInput
             ? .input : shownWorking(session) ? .running : finished[session.id] != nil ? .done : .idle
-        AppWindowFocus.revealTerminal(for: session.pid, state: state)
+        if session.isBackground {
+            ClaudeBackgroundAttach.open(session, state: state)
+        } else {
+            AppWindowFocus.revealTerminal(for: session.pid, state: state)
+        }
         check(session.id)
     }
 
@@ -216,11 +242,41 @@ final class ClaudeSessionsManager: ObservableObject {
 
     private func apply(_ loaded: [ClaudeSession]) {
         defer { NotificationCenter.default.post(name: .sessionMenuMarksChanged, object: nil) }
+        loadedOnce = true
+        let reused = forgetReusedPids(loaded)
         if loaded != sessions { sessions = loaded }
         let inputChanged = absorbInput(loaded)
-        if absorbRuns(loaded) || inputChanged { saveInputWatch() }
+        if absorbRuns(loaded) || inputChanged || reused { saveInputWatch() }
         startWatcherIfNeeded()
         reschedule()
+    }
+
+    /// State kept for a pid whose process changed (another Claude got the pid) is dropped. Returns
+    /// whether the saved start list changed.
+    private func forgetReusedPids(_ live: [ClaudeSession]) -> Bool {
+        var changed = false
+        for session in live {
+            guard let started = session.startedAt?.timeIntervalSince1970 else { continue }
+            let id = session.id
+            if let known = starts[id], abs(known - started) > 2 {
+                finished[id] = nil
+                awaitingInput.remove(id)
+                runningSince[id] = nil
+                idleSince[id] = nil
+                workedRuns.remove(id)
+                restoredRuns.remove(id)
+            }
+            if starts[id] != started {
+                starts[id] = started
+                changed = true
+            }
+        }
+        let liveIDs = Set(live.map(\.id))
+        if starts.keys.contains(where: { !liveIDs.contains($0) }) {
+            starts = starts.filter { liveIDs.contains($0.key) }
+            changed = true
+        }
+        return changed
     }
 
     private func absorbInput(_ live: [ClaudeSession]) -> Bool {
@@ -273,6 +329,11 @@ final class ClaudeSessionsManager: ObservableObject {
                 }
                 continue
             }
+            // Stopped with Ctrl-Z: not working and not finished; the run goes on after `fg`.
+            if session.suspended {
+                idleSince[id] = nil
+                continue
+            }
             guard let start = runningSince[id] else { continue }
             let idleStart = idleSince[id] ?? now
             if idleSince[id] == nil { idleSince[id] = now }
@@ -286,7 +347,7 @@ final class ClaudeSessionsManager: ObservableObject {
             let ranFor = idleStart.timeIntervalSince(start)
             // Terax already reported this turn seen (it often does before the idle hold ends).
             let seen = TeraxPaneSeen.bornChecked(
-                pid: session.pid, runStart: start, seen: seenShells, now: now,
+                pid: session.pid, runStart: start, idleStart: idleStart, seen: seenShells, now: now,
                 descends: { ProcessLookup.descends($0, from: $1) })
             if seen { continue }
             let finish = ClaudeFinish(finishedAt: idleStart, ranFor: restored ? -1 : ranFor, seen: false)
@@ -349,10 +410,12 @@ final class ClaudeSessionsManager: ObservableObject {
         restoredRuns = Set(runningSince.keys)
         // A finish saved as seen predates checking: the panel had shown it, so it counts as checked.
         finished = (file.finished ?? [:]).filter { !$0.value.seen }
+        starts = file.starts ?? [:]
     }
 
     private func saveInputWatch() {
-        let file = InputWatch(awaitingInput: Array(awaitingInput), runningSince: runningSince, finished: finished)
+        let file = InputWatch(
+            awaitingInput: Array(awaitingInput), runningSince: runningSince, finished: finished, starts: starts)
         guard let data = try? JSONEncoder().encode(file) else { return }
         let url = Self.storeURL
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -390,6 +453,7 @@ private struct InputWatch: Codable {
     var awaitingInput: [String]
     var runningSince: [String: Date]?
     var finished: [String: ClaudeFinish]?
+    var starts: [String: Double]?
 }
 
 /// A live session's last run finished, not checked yet.

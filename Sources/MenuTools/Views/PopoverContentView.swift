@@ -170,15 +170,21 @@ struct PopoverContentView: View {
             sessionCrossfade
                 .opacity(1 - settingsOpacity)
                 .allowsHitTesting(!showSettings)
+                .accessibilityHidden(showSettings)
 
             if settingsMounted {
-                SettingsTabView(appState: appState)
-                    .padding(MacToolsTheme.outerPadding)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .reportsSessionPageHeight("settings")
-                    .opacity(settingsOpacity)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .allowsHitTesting(showSettings)
+                IsolatedHost(interactive: showSettings) { [appState] in
+                    SettingsTabView(appState: appState)
+                        .padding(MacToolsTheme.outerPadding)
+                        .frame(width: MacToolsTheme.popoverWidth)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .fixedSize()
+                .reportsSessionPageHeight("settings")
+                .opacity(settingsOpacity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(showSettings)
+                .accessibilityHidden(!showSettings)
             }
         }
         .frame(maxWidth: .infinity, alignment: .top)
@@ -213,6 +219,7 @@ struct PopoverContentView: View {
             .animation(SessionDashboardLayout.pageAnimation, value: statOpacity)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .allowsHitTesting(!showSessions && !showStat)
+            .accessibilityHidden(showSessions || showStat)
 
             if sessionsMounted {
                 SessionsPage(
@@ -230,6 +237,7 @@ struct PopoverContentView: View {
                 .animation(SessionDashboardLayout.pageAnimation, value: sessionsOpacity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(showSessions && !showStat)
+                .accessibilityHidden(!showSessions || showStat)
             }
 
             if statMounted, let statTopic {
@@ -246,6 +254,7 @@ struct PopoverContentView: View {
                 .animation(SessionDashboardLayout.pageAnimation, value: statOpacity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(showStat)
+                .accessibilityHidden(!showStat)
                 .id(statTopic)
             }
         }
@@ -1228,16 +1237,26 @@ private struct ConverterCard: View {
                 }
             }
         } label: {
-            Text(Self.shortName(currentPreset))
-                .font(.system(size: 10, weight: .medium))
+            // The whole box is the label: a borderless menu answered only on its title text.
+            HStack(spacing: 4) {
+                Text(Self.shortName(currentPreset))
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(theme.accent)
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26, alignment: .leading)
+            .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous).strokeBorder(theme.cardStroke))
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .suppressesFocusRing()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 7)
-        .frame(minHeight: 26, maxHeight: 26)
-        .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous).strokeBorder(theme.cardStroke))
         .help(currentPreset)
     }
 

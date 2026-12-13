@@ -81,7 +81,7 @@ final class TeraxLinkService {
         let now = Date()
         guard now.timeIntervalSince(lastRefresh) >= Self.refreshInterval else { return }
         lastRefresh = now
-        app.claudeSessions.refreshNow()
+        await app.claudeSessions.refreshNowInBackground()
         app.cursorSessions.refreshNow()
         app.codexSessions.refreshNow()
         app.antigravitySessions.refreshNow()
@@ -99,6 +99,18 @@ final class TeraxLinkService {
             power: power())
     }
 
+    /// When the shown state began: a working turn from its start, a wait or an idle from Claude's
+    /// own status change, a finish from when it landed. The session's launch only as a fallback.
+    static func claudeSince(
+        state: LinkSession.State, session: ClaudeSession, finishedAt: Date?, runStart: Date?
+    ) -> Date? {
+        switch state {
+        case .done: return finishedAt ?? session.statusChangedAt ?? session.startedAt
+        case .running: return runStart ?? session.statusChangedAt ?? session.startedAt
+        default: return session.statusChangedAt ?? runStart ?? session.startedAt
+        }
+    }
+
     private func sessions() -> [LinkSession] {
         var rows: [LinkSession] = []
         let claude = app.claudeSessions
@@ -111,7 +123,9 @@ final class TeraxLinkService {
                 LinkSession(
                     agent: "claude", name: session.name, project: session.project, state: state,
                     detail: session.needsInput ? session.waitingFor : nil,
-                    since: (state == .done ? finish?.finishedAt : session.startedAt)?.epochMilliseconds,
+                    since: Self.claudeSince(
+                        state: state, session: session, finishedAt: finish?.finishedAt,
+                        runStart: claude.runStart(session.id))?.epochMilliseconds,
                     badge: claude.usage[session.id]?.badge, pid: session.pid,
                     jobs: session.backgroundJobs > 0 ? session.backgroundJobs : nil))
         }

@@ -9,6 +9,8 @@ import Foundation
 /// so the session is not finished yet. A server started the same way never exits: a shell whose
 /// processes listen on a TCP port is a server, and a server alone never keeps a session working.
 /// A job running longer than `maxAge` without a port (a watcher such as `tsc -w`) stops counting too.
+/// A command that ends with `server &` leaves the server behind when its shell exits; launchd adopts
+/// it, so it is found by its environment instead (`detachedShells`).
 /// Pure kernel reads (libproc, sysctl), no spawned tools.
 enum ClaudeBackgroundJobs {
     struct Count: Equatable, Sendable {
@@ -30,9 +32,28 @@ enum ClaudeBackgroundJobs {
         let startedAt: Date?
         /// The regular file the shell writes its output to (Claude's task output for a background command).
         let outputPath: String?
+        /// Its shell has exited and the processes run on their own; `pid` is the dead shell's
+        /// process group. Claude is not waiting on them.
+        var detached = false
+        /// It listened on a port earlier in its life. A dev server that restarts has no port for a
+        /// moment and is still a server then.
+        var listened = false
 
-        var id: pid_t { pid }
-        var isServer: Bool { !ports.isEmpty }
+        /// Detached entries are keyed apart: their `pid` is a group id, which can equal a live pid.
+        var id: pid_t { detached ? -pid : pid }
+        var isServer: Bool { !ports.isEmpty || listened }
+        /// A command that runs until stopped without listening (`tsc -w`, `tail -f`): Claude is not
+        /// waiting for it to end.
+        var isWatcher: Bool { ClaudeBackgroundJobs.isWatchCommand(command) }
+
+        /// A command Claude waits on: no port, not a watcher, its shell alive, younger than `maxAge`.
+        func countsAsJob(now: Date) -> Bool {
+            guard !isServer, !detached, !isWatcher, let startedAt else { return false }
+            return now.timeIntervalSince(startedAt) <= ClaudeBackgroundJobs.maxAge
+        }
+
+        /// The command without the output redirections at its end (`> out.txt 2>&1`), for a row.
+        var displayCommand: String { ClaudeBackgroundJobs.withoutTrailingRedirects(command) }
 
         /// ":3000", ":3000 :5173"; nil without ports.
         var portsText: String? {
@@ -60,13 +81,15 @@ enum ClaudeBackgroundJobs {
             let tree = subtree(of: pid)
             let ports = Array(Set(tree.flatMap(listeningPorts))).sorted()
             let program = tree.dropFirst().lazy.compactMap(name).first { !shellNames.contains($0) }
+            let started = startTime(pid)
             return Shell(
                 pid: pid,
                 command: command(fromScript: args.last ?? "") ?? args.last ?? "",
                 program: program,
                 ports: ports,
-                startedAt: startTime(pid),
-                outputPath: outputFile(pid)
+                startedAt: started,
+                outputPath: outputFile(pid),
+                listened: hasListened(pid, startedAt: started, listening: !ports.isEmpty)
             )
         }
         .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
@@ -78,11 +101,124 @@ enum ClaudeBackgroundJobs {
         for shell in shells {
             if shell.isServer {
                 count.servers += 1
-            } else if let started = shell.startedAt, now.timeIntervalSince(started) <= maxAge {
+            } else if shell.countsAsJob(now: now) {
                 count.jobs += 1
             }
         }
         return count
+    }
+
+    /// Shells seen listening, by pid with their start time (a reused pid is another process).
+    private static let listenedLock = NSLock()
+    nonisolated(unsafe) private static var listenedShells: [pid_t: Date] = [:]
+
+    /// Whether the shell listens now or did earlier; remembers it while it lives.
+    nonisolated static func hasListened(_ pid: pid_t, startedAt: Date?, listening: Bool) -> Bool {
+        let started = startedAt ?? .distantPast
+        listenedLock.lock()
+        defer { listenedLock.unlock() }
+        if listening {
+            if listenedShells.count >= 256 {
+                listenedShells = listenedShells.filter { startTime($0.key) == $0.value }
+            }
+            listenedShells[pid] = started
+            return true
+        }
+        return listenedShells[pid] == started
+    }
+
+    /// `cmd > out.txt 2>&1` reads `cmd`: redirections at the end only, never in the middle.
+    nonisolated static func withoutTrailingRedirects(_ command: String) -> String {
+        var text = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [#"\s*[0-9]?>&[0-9]$"#, #"\s*(&>>?|[0-9]?>>?)\s*[^\s;&|<>'"]+$"#]
+        var changed = true
+        while changed {
+            changed = false
+            for pattern in patterns {
+                guard let range = text.range(of: pattern, options: .regularExpression),
+                    range.lowerBound > text.startIndex
+                else { continue }
+                text = String(text[..<range.lowerBound])
+                changed = true
+            }
+        }
+        return text.isEmpty ? command : text
+    }
+
+    /// Watch modes and followers: commands that run until stopped and never listen on a port.
+    nonisolated static func isWatchCommand(_ command: String) -> Bool {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ";&|()"))
+        let tokens = command.lowercased().components(separatedBy: separators).filter { !$0.isEmpty }
+        let words = Set(tokens)
+        let names = Set(tokens.map { ($0 as NSString).lastPathComponent })
+        if !words.isDisjoint(with: ["--watch", "--watchall", "--follow", "port-forward"]) { return true }
+        if tokens.contains(where: { $0.hasPrefix("--watch=") }) { return true }
+        if !names.isDisjoint(with: ["nodemon", "watchexec", "fswatch", "entr", "ngrok"]) { return true }
+        // `cargo watch`, `tsx watch`, `npm run watch`, `bun --watch`
+        if words.contains("watch") { return true }
+        if names.contains("tsc"), words.contains("-w") { return true }
+        // Tokens are lowercased, so `tail -F` reads as `-f` too.
+        if names.contains("tail") || names.contains("journalctl"), !words.isDisjoint(with: ["-f", "-fn"]) {
+            return true
+        }
+        if words.contains("logs"), words.contains("-f") { return true }
+        let compose = names.contains("docker-compose") || (names.contains("docker") && words.contains("compose"))
+        if compose, words.contains("up"), words.isDisjoint(with: ["-d", "--detach"]) { return true }
+        return false
+    }
+
+    /// Processes Claude started that outlived their shell, keyed by the Claude pid. launchd adopted
+    /// them, but each keeps `CLAUDE_PID` in its environment and the dead shell's process group, which
+    /// puts the processes of one command back together. Only launchd's children that are not group
+    /// leaders are looked at (apps and agents lead their own group), so few environments are read.
+    nonisolated static func detachedShells(excluding sessions: Set<pid_t> = [], since oldest: Date? = nil)
+        -> [pid_t: [Shell]]
+    {
+        let uid = getuid()
+        // One command's processes share the dead shell's group, and only one session started them;
+        // a group can still hold processes of another session (a Claude started from a Claude).
+        struct GroupKey: Hashable {
+            let claude: pid_t
+            let group: pid_t
+        }
+        var groups: [GroupKey: [pid_t]] = [:]
+        for pid in allProcesses() where pid > 1 && !sessions.contains(pid) {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_ppid == 1,
+                info.pbi_uid == uid
+            else { continue }
+            if pid_t(info.pbi_pgid) == pid {
+                // A daemon that started its own group (`setsid`, `--daemonize`) leads it like an app
+                // does. Only one started since the oldest session that listens is looked at further.
+                guard let oldest, TimeInterval(info.pbi_start_tvsec) >= oldest.timeIntervalSince1970 - 1,
+                    !listeningPorts(pid).isEmpty
+                else { continue }
+            }
+            guard let claude = processStrings(pid)?.environment["CLAUDE_PID"].flatMap({ pid_t($0) }), claude > 1
+            else { continue }
+            groups[GroupKey(claude: claude, group: pid_t(info.pbi_pgid)), default: []].append(pid)
+        }
+        var result: [pid_t: [Shell]] = [:]
+        for (key, members) in groups {
+            let roots = members.sorted()
+            let started = roots.compactMap(startTime).min()
+            // A reused pid is not the Claude that started them.
+            if let started, let claudeStarted = startTime(key.claude), claudeStarted > started { continue }
+            var tree: [pid_t] = []
+            for root in roots where tree.count < subtreeCap { tree += subtree(of: root, stoppingAt: sessions) }
+            let shell = Shell(
+                pid: key.group,
+                command: roots.compactMap(commandLine).joined(separator: " & "),
+                program: tree.lazy.compactMap(name).first { !shellNames.contains($0) },
+                ports: Array(Set(tree.flatMap(listeningPorts))).sorted(),
+                startedAt: started,
+                outputPath: roots.lazy.compactMap(outputFile).first,
+                detached: true
+            )
+            result[key.claude, default: []].append(shell)
+        }
+        return result
     }
 
     /// The command inside Claude's shell script: the single-quoted argument of its `eval`,
@@ -116,11 +252,43 @@ enum ClaudeBackgroundJobs {
         return Array(list.prefix(min(Int(count), list.count))).filter { $0 > 0 }
     }
 
-    nonisolated private static func subtree(of root: pid_t) -> [pid_t] {
+    /// The user's processes whose arguments pass `test` (one argument read per process).
+    nonisolated static func processes(whereArguments test: ([String]) -> Bool) -> [pid_t] {
+        let uid = getuid()
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return allProcesses().filter { pid in
+            guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == uid,
+                let args = arguments(pid)
+            else { return false }
+            return test(args)
+        }
+    }
+
+    nonisolated private static func allProcesses() -> [pid_t] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [] }
+        var list = [pid_t](repeating: 0, count: Int(count) + 64)
+        let found = proc_listallpids(&list, Int32(list.count * MemoryLayout<pid_t>.size))
+        guard found > 0 else { return [] }
+        return Array(list.prefix(min(Int(found), list.count)))
+    }
+
+    /// "node --watch server/index.js": the arguments with the program's directory dropped.
+    nonisolated private static func commandLine(_ pid: pid_t) -> String? {
+        guard var args = processStrings(pid)?.arguments, let first = args.first else { return nil }
+        if first.hasPrefix("/") { args[0] = (first as NSString).lastPathComponent }
+        let line = args.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return line.isEmpty ? nil : line
+    }
+
+    nonisolated private static func subtree(of root: pid_t, stoppingAt sessions: Set<pid_t> = []) -> [pid_t] {
         var found = [root]
         var index = 0
         while index < found.count, found.count < subtreeCap {
-            for child in children(of: found[index]) where found.count < subtreeCap { found.append(child) }
+            for child in children(of: found[index]) where found.count < subtreeCap && !sessions.contains(child) {
+                found.append(child)
+            }
             index += 1
         }
         return found
@@ -178,24 +346,54 @@ enum ClaudeBackgroundJobs {
         return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
     }
 
-    /// The process's argv (`KERN_PROCARGS2`), same user only.
     nonisolated private static func arguments(_ pid: pid_t) -> [String]? {
+        processStrings(pid)?.arguments
+    }
+
+    /// The process's argv and environment (`KERN_PROCARGS2`), same user only.
+    nonisolated private static func processStrings(_ pid: pid_t) -> (
+        arguments: [String], environment: [String: String]
+    )? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
         let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
-        // Layout: argc, exec path, NUL padding, then argc NUL-terminated arguments.
+        // Layout: argc, exec path, NUL padding, argc NUL-terminated arguments, then the environment.
         var index = MemoryLayout<Int32>.size
         while index < size, buffer[index] != 0 { index += 1 }
-        var args: [String] = []
-        while args.count < Int(argc), index < size {
+        var strings: [String] = []
+        while index < size {
             while index < size, buffer[index] == 0 { index += 1 }
             let start = index
             while index < size, buffer[index] != 0 { index += 1 }
-            if start < index { args.append(String(decoding: buffer[start..<index], as: UTF8.self)) }
+            if start < index { strings.append(String(decoding: buffer[start..<index], as: UTF8.self)) }
         }
-        return args
+        // A program that sets its own title (npm) writes it over its arguments, padded with spaces
+        // to their old length: one string stands where `argc` were.
+        var argumentCount = min(Int(argc), strings.count)
+        if argc > 1, let first = strings.first, first.hasSuffix(" ") {
+            argumentCount = 1
+            strings[0] = first.trimmingCharacters(in: .whitespaces)
+        }
+        let args = Array(strings.prefix(argumentCount))
+        var environment: [String: String] = [:]
+        for string in strings.dropFirst(argumentCount) {
+            guard let (name, value) = variable(string) else { continue }
+            if environment[name] == nil { environment[name] = value }
+        }
+        return (args, environment)
+    }
+
+    /// "CLAUDE_PID=65714" as a name and value; nil for anything else (the kernel's lowercase
+    /// `executable_path=` entries included).
+    nonisolated static func variable(_ string: String) -> (String, String)? {
+        guard let equals = string.firstIndex(of: "="), equals != string.startIndex else { return nil }
+        let name = string[..<equals]
+        guard name.first.map({ $0 == "_" || ($0.isASCII && $0.isUppercase) }) == true,
+            name.allSatisfy({ $0 == "_" || ($0.isASCII && ($0.isUppercase || $0.isNumber)) })
+        else { return nil }
+        return (String(name), String(string[string.index(after: equals)...]))
     }
 }

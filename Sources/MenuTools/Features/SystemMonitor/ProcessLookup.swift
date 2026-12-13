@@ -31,6 +31,30 @@ enum ProcessLookup {
     }
 
     /// Claude Code's binary is named after its version (`2.1.316`); the install path carries `claude`.
+    /// When the process started; nil for a dead pid.
+    nonisolated static func startTime(_ pid: pid_t) -> Date? {
+        guard let info = kernelInfo(pid) else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        guard start.tv_sec > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }
+
+    /// Stopped by a signal (Ctrl-Z in its terminal).
+    nonisolated static func isStopped(_ pid: pid_t) -> Bool {
+        kernelInfo(pid).map { Int32($0.kp_proc.p_stat) == SSTOP } ?? false
+    }
+
+    nonisolated private static func kernelInfo(_ pid: pid_t) -> kinfo_proc? {
+        guard pid > 0 else { return nil }
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else {
+            return nil
+        }
+        return info
+    }
+
     nonisolated static func isLiveClaude(_ pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
         let hasClaudeComponent = { (full: String) in
@@ -43,7 +67,8 @@ enum ProcessLookup {
         // was launched by (`~/.local/bin/claude`) still says so; a dead pid has no arguments.
         guard let launch = launchPaths(pid) else { return false }
         return launch.contains {
-            hasClaudeComponent($0) || URL(fileURLWithPath: $0).lastPathComponent.caseInsensitiveCompare("claude") == .orderedSame
+            hasClaudeComponent($0)
+                || URL(fileURLWithPath: $0).lastPathComponent.caseInsensitiveCompare("claude") == .orderedSame
         }
     }
 

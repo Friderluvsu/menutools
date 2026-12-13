@@ -271,7 +271,7 @@ enum SessionDetailGroups {
         var groups = Groups()
         for field in fields {
             switch field.label {
-            case "Path", "Id":
+            case "Path", "Id", "Attach":
                 groups.locations.append(field)
             case "In / out", "Cache", "Tokens":
                 groups.figures += figures(field)
@@ -315,7 +315,7 @@ private struct DetailLocationRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: field.label == "Path" ? "folder" : "number")
+            Image(systemName: field.label == "Path" ? "folder" : field.label == "Attach" ? "terminal" : "number")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.tertiary)
                 .frame(width: 12)

@@ -729,42 +729,62 @@ private struct SessionDetailDrawer: View {
     var shells: [ClaudeBackgroundJobs.Shell] = []
     var subagents: [ClaudeSubagents.Subagent] = []
     @State private var fullHeight: CGFloat = 0
+    /// The detail list exists only while the drawer is open or folding shut. Every closed row used
+    /// to keep two copies of it (one to show, one to measure), and unfolding ten idle rows built
+    /// twenty: about half a second of layout on the click.
+    @State private var mounted = false
+    /// Opened by a click (eases from 0), not found open when the row appeared (lands at once).
+    @State private var opening = false
+    @State private var foldToken = 0
 
     var body: some View {
         Color.clear
             .frame(maxWidth: .infinity)
             .frame(height: isOpen ? fullHeight : 0)
             .overlay(alignment: .top) {
-                detailList
-                    .fixedSize(horizontal: false, vertical: true)
-                    .opacity(isOpen ? 1 : 0)
-                    .allowsHitTesting(isOpen)
-            }
-            .background {
-                // Measured outside the clipped frame, so the open animation already knows its height.
-                detailList
-                    .fixedSize(horizontal: false, vertical: true)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear.preference(key: DrawerHeightKey.self, value: proxy.size.height)
+                if mounted {
+                    detailList
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: DrawerHeightKey.self, value: proxy.size.height)
+                            }
                         }
-                    }
+                        .opacity(isOpen ? 1 : 0)
+                        .allowsHitTesting(isOpen)
+                }
             }
             .clipped()
             .onPreferenceChange(DrawerHeightKey.self) { height in
                 guard height > 1, abs(height - fullHeight) > 0.5 else { return }
-                // A section folding inside an open drawer eases with it; the first measure and
-                // anything measured while closed land at once.
-                let eases = isOpen && fullHeight > 0
+                // The first measure after a click and a section folding inside an open drawer ease;
+                // a drawer found open, or anything measured while folding shut, lands at once.
+                let eases = isOpen && (fullHeight > 0 || opening)
                 var transaction = Transaction(animation: eases ? SessionDashboardLayout.detailAnimation : nil)
                 transaction.disablesAnimations = !eases
                 withTransaction(transaction) { fullHeight = height }
             }
+            .onAppear {
+                if isOpen { mounted = true }
+            }
+            .onChange(of: isOpen) { _, open in
+                foldToken += 1
+                opening = open
+                if open {
+                    mounted = true
+                    return
+                }
+                let token = foldToken
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.foldDuration) {
+                    if token == foldToken { mounted = false }
+                }
+            }
             .animation(SessionDashboardLayout.detailAnimation, value: isOpen)
             .accessibilityHidden(!isOpen)
     }
+
+    /// The fold animation is 0.3 s; the list goes once it is out of sight.
+    private static let foldDuration: TimeInterval = 0.4
 
     private var detailList: some View {
         SessionDetailContent(id: id, fields: fields, shells: shells, subagents: subagents)
@@ -790,8 +810,9 @@ enum SessionDetailFields {
             ] + usageFields(usage) + [
                 field("Path", session.shortCwd, mono: true, middle: true),
                 field("Id", session.sessionId, mono: true, middle: true),
+                field("Attach", session.attachCommand ?? "", mono: true),
                 field("Pid", "\(session.pid)", mono: true),
-                field("Kind", titled(session.kind)),
+                field("Kind", session.isBackground ? "Background" : titled(session.kind)),
                 field("Entry", entryLabel(session.entrypoint)),
                 field("Version", session.version ?? ""),
             ])

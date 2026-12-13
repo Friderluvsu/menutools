@@ -92,6 +92,9 @@ if CommandLine.arguments.contains("--session-usage-diagnose") {
 }
 
 if CommandLine.arguments.contains("--claude-jobs-diagnose") {
+    let rules = ClaudeSessionRules.check()
+    for (name, ok) in rules where !ok { print("rule FAIL: \(name)") }
+    print("rules: \(rules.filter(\.1).count)/\(rules.count) ok")
     for session in ClaudeSessionFiles.load() {
         let tree = ClaudeBackgroundJobs.count(session.shells)
         print(

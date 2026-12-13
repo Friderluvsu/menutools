@@ -413,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The panel frame is driven by panelContentHeightChanged, not by hosting-view constraints.
         hostingView.sizingOptions = []
         panel.contentView = hostingView
+        PanelFrameLog.attach(to: hostingView)
         // Catalog themes force the dark appearance so
         // AppKit controls match the theme; Classic follows the system.
         ThemeManager.shared.$theme
@@ -469,6 +470,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let minX = screenVisible.minX + 8
         let maxX = screenVisible.maxX - panelSize.width - 8
         x = max(minX, min(x, maxX))
+        if let pinned = PanelFrameLog.topLeft {
+            let frame = NSRect(x: pinned.x, y: pinned.y - panelSize.height, width: panelSize.width, height: panelSize.height)
+            if panel.frame != frame { panel.setFrame(frame, display: panel.isVisible, animate: false) }
+            return
+        }
 
         // Anchor the top once per open. Later height changes only move the bottom edge.
         // Animating setFrame is what made the whole panel jump toward the menu bar.

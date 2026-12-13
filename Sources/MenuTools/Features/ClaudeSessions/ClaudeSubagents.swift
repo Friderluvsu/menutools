@@ -39,14 +39,101 @@ enum ClaudeSubagents {
         }
     }
 
-    /// Running subagents beyond this age without a write are treated as gone (same rule as the count).
+    /// Running subagents beyond this age without a write are treated as gone (same rule as the count),
+    /// unless they wait on a tool call (`isLive`).
     static let staleAfter: TimeInterval = 600
+    /// A subagent inside one tool call (a long build or test run) writes nothing until it returns.
+    /// Its last entry is the call; it counts as running this long after it.
+    static let toolCallLimit: TimeInterval = 3 * 3600
+
+    /// The tool call a transcript ends in: its tool's name and when it was made.
+    struct PendingCall: Equatable, Sendable {
+        var tool: String
+        var at: Date?
+    }
+
+    /// A running subagent (no `finished` or `stoppedByUser`) is live: written in the last
+    /// `staleAfter`, or still inside a tool call that this process started (a call from before the
+    /// process started belongs to an interrupted run) and younger than `toolCallLimit`. A Bash call
+    /// also needs a shell of the session started for it, so a call that died without a result
+    /// does not hold the session for hours.
+    nonisolated static func isLive(
+        last: Date, now: Date, transcript: URL, transcriptModified: Date?, since processStart: Date?,
+        shellStarts: [Date] = []
+    ) -> Bool {
+        let age = now.timeIntervalSince(last)
+        if age < staleAfter { return true }
+        guard age < toolCallLimit, let transcriptModified else { return false }
+        if let processStart, transcriptModified < processStart { return false }
+        guard let call = pendingCall(transcript, modified: transcriptModified) else { return false }
+        return holds(call, shellStarts: shellStarts)
+    }
+
+    /// Pure: a pending call still holds its subagent.
+    nonisolated static func holds(_ call: PendingCall, shellStarts: [Date]) -> Bool {
+        guard call.tool == "Bash" else { return true }
+        guard let at = call.at else { return !shellStarts.isEmpty }
+        return shellStarts.contains { $0 >= at.addingTimeInterval(-5) }
+    }
+
+    nonisolated(unsafe) private static var toolCalls: [String: (modified: Date, call: PendingCall?)] = [:]
+
+    /// The transcript's last message is the assistant's, with a `tool_use` and nothing after it.
+    nonisolated static func pendingCall(_ url: URL, modified: Date) -> PendingCall? {
+        lock.lock()
+        let cached = toolCalls[url.path]
+        lock.unlock()
+        if let cached, cached.modified == modified { return cached.call }
+        let call = lastMessage(url).flatMap(pendingCall)
+        lock.lock()
+        if toolCalls.count > 200 { toolCalls.removeAll() }
+        toolCalls[url.path] = (modified, call)
+        lock.unlock()
+        return call
+    }
+
+    /// The last `user` or `assistant` entry in the transcript's final 64 KiB.
+    nonisolated private static func lastMessage(_ url: URL) -> [String: Any]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return nil }
+        let window: UInt64 = 64 * 1024
+        try? handle.seek(toOffset: size > window ? size - window : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+            guard let entry = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                let type = entry["type"] as? String
+            else { continue }
+            if type == "user" || type == "assistant" { return entry }
+        }
+        return nil
+    }
+
+    nonisolated(unsafe) private static let timestampFormat: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    nonisolated static func pendingCall(_ entry: [String: Any]) -> PendingCall? {
+        guard entry["type"] as? String == "assistant", let message = entry["message"] as? [String: Any],
+            let content = message["content"] as? [[String: Any]],
+            let use = content.last(where: { $0["type"] as? String == "tool_use" })
+        else { return nil }
+        lock.lock()
+        let at = (entry["timestamp"] as? String).flatMap { timestampFormat.date(from: $0) }
+        lock.unlock()
+        return PendingCall(tool: use["name"] as? String ?? "", at: at)
+    }
+
     /// Finished subagents are listed for this long after they end, at most `recentLimit` of them.
     static let recentFor: TimeInterval = 30 * 60
     static let recentLimit = 4
 
     /// Running subagents first (oldest first), then the latest finished ones.
-    nonisolated static func list(sessionId: String, cwd: String, now: Date = Date()) -> [Subagent] {
+    nonisolated static func list(
+        sessionId: String, cwd: String, since processStart: Date? = nil, shellStarts: [Date] = [], now: Date = Date()
+    ) -> [Subagent] {
         guard let dir = ClaudeSessionFiles.subagentDirectory(sessionId: sessionId, cwd: cwd) else { return [] }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         var running: [Subagent] = []
@@ -59,12 +146,21 @@ enum ClaudeSubagents {
             let transcript = dir.appendingPathComponent(base + ".jsonl")
             let transcriptModified = ClaudeSessionFiles.modificationDate(transcript)
             let last = max(metaModified, transcriptModified ?? .distantPast)
-            guard now.timeIntervalSince(last) < recentFor, let meta = meta(metaURL, modified: metaModified) else {
+            guard now.timeIntervalSince(last) < max(recentFor, toolCallLimit),
+                let meta = meta(metaURL, modified: metaModified)
+            else {
                 continue
             }
             let state: Subagent.State =
                 meta.finished == true ? .finished : meta.stoppedByUser == true ? .stopped : .running
-            if state == .running, now.timeIntervalSince(last) >= staleAfter { continue }
+            if state != .running, now.timeIntervalSince(last) >= recentFor { continue }
+            if state == .running,
+                !isLive(
+                    last: last, now: now, transcript: transcript, transcriptModified: transcriptModified,
+                    since: processStart, shellStarts: shellStarts)
+            {
+                continue
+            }
             let tail = transcriptModified.flatMap { summary(transcript, modified: $0) }
             let id = base.hasPrefix("agent-") ? String(base.dropFirst("agent-".count)) : base
             let agent = Subagent(

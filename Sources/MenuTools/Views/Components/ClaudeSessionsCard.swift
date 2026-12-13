@@ -29,14 +29,18 @@ struct ClaudeSessionsCard: View {
                             AgentLiveRow(
                                 expansionID: "claude:\(session.id)",
                                 name: session.name,
-                                statusTitle: manager.shownWorking(session) ? "Running" : session.statusTitle,
+                                // Inside the idle hold it is still Running; otherwise its own words
+                                // ("Waiting on a background job").
+                                statusTitle: manager.shownWorking(session) && !session.isWorking
+                                    ? "Running" : session.statusTitle,
                                 needsInput: session.needsInput,
                                 isRunning: manager.shownWorking(session),
                                 project: session.project,
                                 uptime: session.uptime(now: context.date),
                                 details: SessionDetailFields.claude(session, usage: manager.usage[session.id]),
                                 tooltip: session.tooltip,
-                                revealHint: "Click to show its window",
+                                revealHint: session.isBackground
+                                    ? "Click to attach to it in a terminal" : "Click to show its window",
                                 done: manager.finished[session.id].map { endedAgo($0.finishedAt, now: context.date) },
                                 usage: manager.usage[session.id],
                                 onCheck: { manager.check(session.id) },
