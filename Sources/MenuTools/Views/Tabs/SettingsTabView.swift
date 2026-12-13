@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 /// Settings is split into short pages so the panel always fits its content without scrolling.
@@ -9,6 +10,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case mouse = "Mouse"
     case messages = "Messages"
     case network = "Network"
+    case remote = "Remote"
 
     var id: String { rawValue }
 
@@ -21,6 +23,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .mouse: return nil
         case .messages: return selected ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right"
         case .network: return "globe"
+        case .remote: return "iphone"
         }
     }
 }
@@ -230,6 +233,7 @@ private struct SettingsSectionPage: View {
             case .look:
                 ThemeGallery()
                 DashboardLayoutCard()
+                QuickTogglesCard()
             case .windows:
                 Picker("", selection: $windowsTab) {
                     Text("Controls").tag("controls")
@@ -252,6 +256,9 @@ private struct SettingsSectionPage: View {
             case .network:
                 spoofDPICard
                 requirementsCard
+            case .remote:
+                RemoteMouseSettingsCard(manager: appState.remoteMouse)
+                PhoneAlarmSettingsCard()
             }
         }
         .frame(maxWidth: .infinity, alignment: .top)
@@ -900,7 +907,7 @@ private struct StatusLightsRows: View {
         for group in StatusLightStyle.Group.allCases {
             items.append(.header(group.rawValue))
             for style in StatusLightStyle.allCases where style.group == group {
-                items.append(PopupItem(title: style.rawValue, image: preview(style), value: style))
+                items.append(PopupItem(title: style.title, image: preview(style), value: style))
             }
         }
         return items
@@ -1000,6 +1007,7 @@ private struct ExtraToggle: View {
 /// instead of a card of four switches, which pushed General past the screen height.
 private struct AILimitsProvidersRow: View {
     @ObservedObject var manager: AILimitsManager
+    @AppStorage(ClaudeLoginRenewer.enabledKey) private var claudeAutoRenew = true
 
     var body: some View {
         SettingsRow(title: "AI limits") {
@@ -1014,8 +1022,141 @@ private struct AILimitsProvidersRow: View {
                 ExtraToggle(
                     symbol: manager.warningsEnabled ? "bell.fill" : "bell", help: "Warn at 80% and 95%",
                     isOn: $manager.warningsEnabled)
+                // Expired login: a tiny headless `claude` call lets Claude Code refresh its own token.
+                ExtraToggle(symbol: "key.fill", help: "Auto-renew Claude login", isOn: $claudeAutoRenew)
+                    .disabled(!manager.enabledProviders.contains(.claude))
             }
         }
+    }
+}
+
+// MARK: - Phone alarm (Bark)
+
+/// Bark key for the "Alarm when done" ring on the iPhone. Stored in the Keychain; the field never
+/// shows a saved key back, only whether one is set.
+private struct PhoneAlarmSettingsCard: View {
+    @State private var draft = ""
+    @State private var configured = BarkNotifier.isConfigured
+    @State private var status: String?
+
+    var body: some View {
+        SettingsCard(title: "Phone Alarm", icon: "bell.badge", color: .secondary) {
+            SettingsRow(title: configured ? "Bark · set" : "Bark key") {
+                HStack(spacing: 6) {
+                    SecureField(configured ? "Replace" : "Key or link", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: 130)
+                        .onSubmit(save)
+                    Button("Save", action: save).disabled(draft.isEmpty)
+                    if configured {
+                        Button("Test") {
+                            status = "Ringing…"
+                            BarkNotifier.ring(title: "MenuTools", body: "Test alarm") { error in
+                                DispatchQueue.main.async { status = error ?? "Sent" }
+                            }
+                        }
+                        Button {
+                            BarkNotifier.save("")
+                            configured = false
+                            status = nil
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .help("Remove key")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if let status {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(status == "Sent" || status == "Ringing…" ? Color.secondary : Color.red)
+            }
+        }
+    }
+
+    private func save() {
+        guard !draft.isEmpty else { return }
+        BarkNotifier.save(draft)
+        draft = ""
+        configured = BarkNotifier.isConfigured
+        status = configured ? nil : "Not a Bark key or link"
+    }
+}
+
+// MARK: - Remote Mouse
+
+private struct RemoteMouseSettingsCard: View {
+    @ObservedObject var manager: RemoteMouseManager
+    @State private var copied = false
+
+    var body: some View {
+        SettingsCard(title: "Phone Mouse", icon: "hand.point.up.left", color: .secondary) {
+            SettingsRow(title: "Enabled") {
+                Toggle("", isOn: $manager.isEnabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+
+            if !manager.canPostEvents {
+                Divider().opacity(0.35)
+                PermissionRow(title: "Accessibility", isGranted: false, action: manager.requestAccess)
+            }
+
+            if manager.isEnabled, let url = manager.url {
+                Divider().opacity(0.35)
+                HStack(alignment: .top, spacing: 10) {
+                    if let image = Self.qrImage(url) {
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 112, height: 112)
+                            .padding(5)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(manager.clientCount > 0 ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 7, height: 7)
+                            Text(manager.clientCount > 0 ? "\(manager.clientCount) connected" : "Scan with phone")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        Button(copied ? "Copied" : "Copy link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url, forType: .string)
+                            copied = true
+                        }
+                        Button("New link") { manager.regenerateToken() }
+                            .help("Old QR stops working")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Spacer(minLength: 0)
+                }
+            } else if manager.isStarting {
+                Text("Starting…").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+
+            if let error = manager.errorMessage {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { manager.refreshPermission() }
+    }
+
+    private static func qrImage(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 

@@ -1,6 +1,6 @@
 import AppKit
 
-/// Count styles (Halo, Pills, Moons, Galaxy): one mark per session, up to 9 in all, laid out by
+/// Count styles (Halo, Pills (Z), Pills (F), Moons, Galaxy): one mark per session, up to 9 in all, laid out by
 /// how many there are. One session alone fills the icon; more split it. Marks of one state sit
 /// together (input, running, ended, in that order). Quiet shows a plain outline in the menu bar colour.
 enum CountLayout {
@@ -18,6 +18,18 @@ enum CountLayout {
 
     static func pillsWidth(_ n: Int) -> CGFloat {
         max(pillsBaseWidth, CGFloat(n) * minPill + CGFloat(max(n - 1, 0)) * pillGap)
+    }
+
+    /// Pills (Z) are fully round; Pills (F) have the battery body's continuous 4pt corners.
+    static func pillCornerRadius(_ rect: CGRect, style: StatusLightStyle) -> CGFloat {
+        style == .pillsF ? min(4, rect.width / 2, rect.height / 2) : min(rect.width, rect.height) / 2
+    }
+
+    static func pillPath(_ rect: CGRect, style: StatusLightStyle) -> CGPath {
+        let radius = pillCornerRadius(rect, style: style)
+        return style == .pillsF
+            ? BatteryIconRenderer.continuousRoundedRect(rect, radius: radius)
+            : CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
     }
 
     struct Item {
@@ -88,12 +100,13 @@ enum CountLayout {
                 let start = gap / 2 + CGFloat(index) * (length + gap)
                 return Item(key: key(mark), state: mark.state, kind: .arc(start: start, end: start + length))
             }
-        case .pills:
-            // One wide pill split into equal pills with the same small gap between all of them. Past
-            // a few sessions the pills keep `minPill` and the icon widens (`pillsWidth`).
-            let width = pillsWidth(n)
-            let height = pillHeight
-            let gap = pillGap
+        case .pills, .pillsF:
+            // One wide pill split into equal pills with the same small gap between all of them.
+            // Pills (Z): past a few sessions the pills keep `minPill` and the icon widens (`pillsWidth`).
+            // Pills (F): same body as the Golden Gate battery beside it, 23x12pt, fixed width.
+            let width = style == .pills ? pillsWidth(n) : style.contentSize.width
+            let height = style == .pills ? pillHeight : 12
+            let gap = style == .pills ? pillGap : 1.2
             let pill = (width - CGFloat(n - 1) * gap) / CGFloat(n)
             return marks.enumerated().map { index, mark in
                 let x = CGFloat(index) * (pill + gap)
@@ -200,6 +213,12 @@ enum CountLayout {
             return Quiet(
                 path: CGPath(roundedRect: rect, cornerWidth: 5.6, cornerHeight: 5.6, transform: nil), filled: false,
                 lineWidth: 1.3)
+        case .pillsF:
+            let width = style.contentSize.width
+            let rect = CGRect(x: 0.65, y: 9 - 6 + 0.65, width: width - 1.3, height: 12 - 1.3)
+            return Quiet(
+                path: BatteryIconRenderer.continuousRoundedRect(rect, radius: 3.4), filled: false,
+                lineWidth: 1.3)
         case .galaxy:
             var transform = CGAffineTransform(translationX: 9, y: 9).scaledBy(x: 6.4, y: 6.4)
             return Quiet(path: unitPath(style: .galaxy).copy(using: &transform) ?? ringPath, filled: true)
@@ -256,8 +275,7 @@ enum CountLayout {
                 ctx.strokePath()
                 ctx.restoreGState()
             case .pill(let rect):
-                let radius = min(rect.width, rect.height) / 2
-                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                ctx.addPath(pillPath(rect, style: style))
                 ctx.setFillColor(color)
                 ctx.fillPath()
             case .dot(let center, let size):

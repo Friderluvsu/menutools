@@ -165,6 +165,7 @@ final class AppState: ObservableObject {
     let windowManager = WindowManager()
     let mouse: MouseManager
     let universalControl = UniversalControlManager()
+    let remoteMouse = RemoteMouseManager()
     let aiLimits: AILimitsManager
     let claudeSessions: ClaudeSessionsManager
     let cursorSessions: CursorSessionsManager

@@ -15,6 +15,9 @@ final class BatteryManager: ObservableObject {
     @Published var healthText: String?
     @Published var cycleCount: Int?
     @Published var powerWatts: Double?
+    /// Whole-Mac power draw (PowerTelemetryData.SystemLoad), on battery or adapter.
+    @Published var systemWatts: Double?
+    @Published var adapterWatts: Int?
     @Published var batteryTemperatureC: Double?
     @Published var capacityMaxMah: Int?
     @Published var capacityDesignMah: Int?
@@ -92,6 +95,8 @@ final class BatteryManager: ObservableObject {
         var health: String?
         var cycles: Int?
         var watts: Double?
+        var systemWatts: Double?
+        var adapterWatts: Int?
         var temperature: Double?
         var capacityMax: Int?
         var capacityDesign: Int?
@@ -103,7 +108,13 @@ final class BatteryManager: ObservableObject {
     /// AppleSmartBattery registry entry carries the rest and is read on the same power event.
     private static func extras(from desc: [String: Any]) -> Extras {
         let registry = smartBattery()
-        func value(_ key: String) -> Int? { number(registry, key) ?? number(desc, key) }
+        // macOS 27 keeps the pack temperature only on the AppleSmartBatteryPack child.
+        let pack = smartBattery("AppleSmartBatteryPack")["BatteryData"] as? [String: Any] ?? [:]
+        // macOS 27 moved capacity, design capacity and temperature into the BatteryData dictionary.
+        let batteryData = registry["BatteryData"] as? [String: Any] ?? [:]
+        let telemetry = registry["PowerTelemetryData"] as? [String: Any] ?? [:]
+        let adapter = registry["AdapterDetails"] as? [String: Any] ?? [:]
+        func value(_ key: String) -> Int? { number(registry, key) ?? number(batteryData, key) ?? number(desc, key) }
 
         var health: String?
         let design = value("DesignCapacity")
@@ -125,8 +136,12 @@ final class BatteryManager: ObservableObject {
             watts = Double(abs(milliamps)) * Double(millivolts) / 1_000_000
         }
 
+        // Whole-Mac draw in mW, measured by the power controller whether on battery or adapter.
+        let systemWatts = number(telemetry, "SystemLoad").flatMap { (1..<500_000).contains($0) ? Double($0) / 1000 : nil }
+        let adapterWatts = number(adapter, "Watts").flatMap { (1..<500).contains($0) ? $0 : nil }
+
         var temperature: Double?
-        if let raw = value("Temperature") {
+        if let raw = value("Temperature") ?? number(pack, "Temperature") {
             let celsius = raw > 200 ? Double(raw) / 100 : Double(raw)
             if (10...80).contains(celsius) { temperature = celsius }
         }
@@ -137,6 +152,8 @@ final class BatteryManager: ObservableObject {
             health: health,
             cycles: cycles.flatMap { $0 > 0 ? $0 : nil },
             watts: watts,
+            systemWatts: systemWatts,
+            adapterWatts: adapterWatts,
             temperature: temperature,
             capacityMax: maxMah,
             capacityDesign: designMah,
@@ -144,8 +161,8 @@ final class BatteryManager: ObservableObject {
             milliamps: milliamps.flatMap { abs($0) < 20_000 ? $0 : nil })
     }
 
-    private static func smartBattery() -> [String: Any] {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    private static func smartBattery(_ className: String = "AppleSmartBattery") -> [String: Any] {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
         guard service != 0 else { return [:] }
         defer { IOObjectRelease(service) }
         var unmanaged: Unmanaged<CFMutableDictionary>?
@@ -174,6 +191,8 @@ final class BatteryManager: ObservableObject {
         if healthText != extras?.health { healthText = extras?.health }
         if cycleCount != extras?.cycles { cycleCount = extras?.cycles }
         if powerWatts != extras?.watts { powerWatts = extras?.watts }
+        if systemWatts != extras?.systemWatts { systemWatts = extras?.systemWatts }
+        if adapterWatts != extras?.adapterWatts { adapterWatts = extras?.adapterWatts }
         if batteryTemperatureC != extras?.temperature { batteryTemperatureC = extras?.temperature }
         if capacityMaxMah != extras?.capacityMax { capacityMaxMah = extras?.capacityMax }
         if capacityDesignMah != extras?.capacityDesign { capacityDesignMah = extras?.capacityDesign }

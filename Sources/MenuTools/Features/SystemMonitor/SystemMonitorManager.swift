@@ -5,7 +5,7 @@ import SystemConfiguration
 @MainActor
 final class SystemMonitorManager: ObservableObject {
     @Published var cpuUsage: Double = 0.0
-    @Published var cpuTemperature: Double = 42.0
+    @Published var cpuTemperature: Double = 0  // 0 until the first SMC read: shown as "—"
     @Published var memoryUsedGB: Double = 0.0
     @Published var memoryTotalGB: Double = 0.0
     @Published var memoryPercent: Double = 0.0

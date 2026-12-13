@@ -1064,6 +1064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState?.antiSleep.prepareForTermination()
         // A ringing alarm may have raised the volume; put it back.
         appState?.afterDone.stopAlarm()
+        appState?.remoteMouse.stop()  // terminates cloudflared
         appState?.mouse.prepareForTermination()
         appState?.stopTeraxLink()
     }

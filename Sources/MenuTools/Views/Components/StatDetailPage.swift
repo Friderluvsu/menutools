@@ -405,6 +405,10 @@ private struct BatteryDetail: View {
             }
             FactGrid(items: batteryFacts)
         }
+        // Power events arrive only every minute or two; read the live values while the page is open.
+        .onReceive(Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()) { _ in
+            battery.refreshBatteryState()
+        }
     }
 
     private var batteryFacts: [Fact] {
@@ -419,8 +423,18 @@ private struct BatteryDetail: View {
         if let cycles = battery.cycleCount {
             items.append(Fact(id: "cycles", label: "Cycles", value: "\(cycles)", tint: .secondary))
         }
+        if let draw = battery.systemWatts {
+            items.append(Fact(id: "draw", label: "Draw", value: String(format: "%.1f W", draw), tint: .yellow))
+        }
         if let watts = battery.powerWatts {
-            items.append(Fact(id: "power", label: "Power", value: String(format: "%.1f W", watts), tint: .yellow))
+            let charging = (battery.currentMilliamps ?? 0) > 0
+            items.append(
+                Fact(
+                    id: "power", label: charging ? "Charge" : "Battery", value: String(format: "%.1f W", watts),
+                    tint: charging ? .green : .secondary))
+        }
+        if let adapter = battery.adapterWatts, battery.isPluggedIn {
+            items.append(Fact(id: "adapter", label: "Adapter", value: "\(adapter) W", tint: .secondary))
         }
         if let current = battery.currentMilliamps {
             let charging = current > 0

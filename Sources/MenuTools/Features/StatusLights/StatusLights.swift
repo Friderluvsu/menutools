@@ -23,6 +23,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
     case lantern = "Lantern"
     case halo = "Halo"
     case pills = "Pills"
+    case pillsF = "Pills F"
     case moons = "Moons"
     case galaxy = "Galaxy"
     case gauge = "Gauge"
@@ -34,6 +35,15 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Shown in the picker. The two Pills variants: (Z) widens with many sessions, (F) matches the battery body.
+    var title: String {
+        switch self {
+        case .pills: return "Pills (Z)"
+        case .pillsF: return "Pills (F)"
+        default: return rawValue
+        }
+    }
+
     /// Picker sections.
     enum Group: String, CaseIterable {
         case lights = "Lights"
@@ -43,7 +53,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
 
     var group: Group {
         switch self {
-        case .halo, .pills, .moons, .galaxy: return .counts
+        case .halo, .pills, .pillsF, .moons, .galaxy: return .counts
         case .gauge, .matrix, .timeline, .badge, .radar, .meter: return .pro
         default: return .lights
         }
@@ -63,7 +73,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
     static let padding = NSSize(width: 3, height: 2)
 
     /// Full image size: drawing area plus padding. Constant per style, so the item never changes width
-    /// mid-animation, except Pills, which widens once its pills would get thinner than `CountLayout.minPill`.
+    /// mid-animation, except Pills (Z), which widens once its pills would get thinner than `CountLayout.minPill`.
     var canvas: NSSize { canvas(counts: [0, 0, 0]) }
 
     func canvas(counts: [Int]) -> NSSize {
@@ -72,7 +82,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
             width: content.width + Self.padding.width * 2, height: content.height + Self.padding.height * 2)
     }
 
-    /// Drawing area for these session counts: `contentSize`, wider for Pills with many sessions.
+    /// Drawing area for these session counts: `contentSize`, wider for Pills (Z) with many sessions.
     func contentSize(counts: [Int]) -> NSSize {
         guard self == .pills else { return contentSize }
         return NSSize(width: CountLayout.pillsWidth(CountLayout.countMarks(counts).count), height: contentSize.height)
@@ -87,6 +97,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
         case .pulse: return NSSize(width: 22, height: 18)
         case .lantern: return NSSize(width: 12, height: 18)
         case .pills: return NSSize(width: 20, height: 18)
+        case .pillsF: return NSSize(width: 23, height: 18)
         case .timeline: return NSSize(width: 22, height: 18)
         case .meter: return NSSize(width: 8, height: 18)
         default: return NSSize(width: 18, height: 18)
@@ -719,7 +730,8 @@ final class StatusLightsView: NSView {
         case .pill(let rect):
             layer.bounds = CGRect(origin: .zero, size: rect.size)
             layer.position = CGPoint(x: rect.midX, y: rect.midY)
-            layer.cornerRadius = min(rect.width, rect.height) / 2
+            layer.cornerRadius = CountLayout.pillCornerRadius(rect, style: style)
+            layer.cornerCurve = style == .pillsF ? .continuous : .circular
         case .dot(let center, let size):
             guard let shape = layer as? CAShapeLayer else { return }
             // The path itself is scaled (not the layer), so the shape stays sharp at any size.
