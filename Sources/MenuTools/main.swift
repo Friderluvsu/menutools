@@ -91,6 +91,32 @@ if CommandLine.arguments.contains("--session-usage-diagnose") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--claude-jobs-diagnose") {
+    let rules = ClaudeSessionRules.check()
+    for (name, ok) in rules where !ok { print("rule FAIL: \(name)") }
+    print("rules: \(rules.filter(\.1).count)/\(rules.count) ok")
+    for session in ClaudeSessionFiles.load() {
+        let tree = ClaudeBackgroundJobs.count(session.shells)
+        print(
+            "pid \(session.pid) \(session.project) status=\(session.status) jobs=\(tree.jobs) servers=\(tree.servers) "
+                + "shown=\(session.statusTitle)")
+        for shell in session.shells {
+            print(
+                "  shell \(shell.pid) program=\(shell.program ?? "-") ports=\(shell.portsText ?? "-") "
+                    + "age=\(shell.age(now: Date()) ?? "-") output=\(shell.outputPath ?? "-")")
+            print("    $ \(shell.command.prefix(200))")
+        }
+        for agent in session.subagents {
+            print(
+                "  subagent \(agent.id) \(agent.state) type=\(agent.type) model=\(agent.modelLabel ?? "-") "
+                    + "background=\(agent.background) \(SubagentFormat.when(agent, now: Date())) "
+                    + "\"\(agent.description)\"")
+            print("    > \(agent.activity?.prefix(160) ?? "-")")
+        }
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--stat-diagnose") {
     for line in StatSampler.diagnose() { print(line) }
     exit(0)

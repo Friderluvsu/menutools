@@ -14,11 +14,13 @@ enum SessionNotifier {
 
     /// `identifier` is the full request id, e.g. `cursor-ended-<chat id>`. `session` (`cursor:<id>`)
     /// makes a click on it check and reveal that row (`SessionNotificationRouter`).
-    static func post(title: String, name: String, project: String, identifier: String, session: String? = nil) {
+    static func post(title: String, name: String, project: String, identifier: String, event: ChimeEvent = .done,
+        session: String? = nil
+    ) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = project == "—" || project.isEmpty ? name : "\(name) · \(project)"
-        content.sound = .default
+        content.sound = Chimes.notificationSound(event)
         if let session { content.userInfo = [SessionNotificationRouter.sessionKey: session] }
         Alerts.post(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }

@@ -17,7 +17,7 @@ extension AppState {
         var rows: [SessionPeekRow] = []
         for session in claudeSessions.sessions {
             let done = claudeSessions.finished[session.id].map { !$0.seen } ?? false
-            let state = session.needsInput ? 0 : (session.isWorking ? 1 : (done ? 2 : -1))
+            let state = session.needsInput ? 0 : (claudeSessions.shownWorking(session) ? 1 : (done ? 2 : -1))
             guard state >= 0 else { continue }
             rows.append(
                 SessionPeekRow(
@@ -51,7 +51,8 @@ extension AppState {
                     state: 2))
         }
         for session in antigravitySessions.sessions {
-            let state = session.needsInput ? 0 : (session.status == "running" ? 1 : -1)
+            let done = antigravitySessions.isDone(session)
+            let state = session.needsInput ? 0 : (session.status == "running" ? 1 : (done ? 2 : -1))
             guard state >= 0 else { continue }
             rows.append(
                 SessionPeekRow(
@@ -94,8 +95,11 @@ final class SessionPeekController {
     }
 
     /// New rows while the card is up (a session started or finished under the pointer).
-    func refresh(_ rows: [SessionPeekRow]) {
-        guard let window, window.isVisible, rows != shownRows, let button = shownButton else { return }
+    /// `rows` is evaluated only while the card is up.
+    func refresh(_ rows: @autoclosure () -> [SessionPeekRow]) {
+        guard let window, window.isVisible, let button = shownButton else { return }
+        let rows = rows()
+        guard rows != shownRows else { return }
         show(rows: rows, under: button)
     }
 

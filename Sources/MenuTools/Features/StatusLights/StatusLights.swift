@@ -23,6 +23,7 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
     case lantern = "Lantern"
     case halo = "Halo"
     case pills = "Pills"
+    case pillsF = "Pills F"
     case moons = "Moons"
     case galaxy = "Galaxy"
     case gauge = "Gauge"
@@ -34,6 +35,15 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Shown in the picker. The two Pills variants: (Z) widens with many sessions, (F) matches the battery body.
+    var title: String {
+        switch self {
+        case .pills: return "Pills (Z)"
+        case .pillsF: return "Pills (F)"
+        default: return rawValue
+        }
+    }
+
     /// Picker sections.
     enum Group: String, CaseIterable {
         case lights = "Lights"
@@ -43,13 +53,13 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
 
     var group: Group {
         switch self {
-        case .halo, .pills, .moons, .galaxy: return .counts
+        case .halo, .pills, .pillsF, .moons, .galaxy: return .counts
         case .gauge, .matrix, .timeline, .badge, .radar, .meter: return .pro
         default: return .lights
         }
     }
 
-    /// One mark per session (up to 3 per state) instead of one light per state; see `CountLayout`.
+    /// One mark per session (up to 9; scenes 3 per state) instead of one light per state; see `CountLayout`.
     var isCounting: Bool { group != .lights }
 
     /// Count styles drawn as little pictures (`SceneLights.swift`).
@@ -62,11 +72,20 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
     /// the menu bar's thickness, so AppKit never scales the image down.
     static let padding = NSSize(width: 3, height: 2)
 
-    /// Full image size: drawing area plus padding. Constant per style, so the item never changes width mid-animation.
-    var canvas: NSSize {
-        let content = contentSize
+    /// Full image size: drawing area plus padding. Constant per style, so the item never changes width
+    /// mid-animation, except Pills (Z), which widens once its pills would get thinner than `CountLayout.minPill`.
+    var canvas: NSSize { canvas(counts: [0, 0, 0]) }
+
+    func canvas(counts: [Int]) -> NSSize {
+        let content = contentSize(counts: counts)
         return NSSize(
             width: content.width + Self.padding.width * 2, height: content.height + Self.padding.height * 2)
+    }
+
+    /// Drawing area for these session counts: `contentSize`, wider for Pills (Z) with many sessions.
+    func contentSize(counts: [Int]) -> NSSize {
+        guard self == .pills else { return contentSize }
+        return NSSize(width: CountLayout.pillsWidth(CountLayout.countMarks(counts).count), height: contentSize.height)
     }
 
     var contentSize: NSSize {
@@ -77,7 +96,8 @@ enum StatusLightStyle: String, CaseIterable, Identifiable {
         case .bars: return NSSize(width: 18, height: 18)
         case .pulse: return NSSize(width: 22, height: 18)
         case .lantern: return NSSize(width: 12, height: 18)
-        case .pills: return NSSize(width: 23, height: 18)
+        case .pills: return NSSize(width: 20, height: 18)
+        case .pillsF: return NSSize(width: 23, height: 18)
         case .timeline: return NSSize(width: 22, height: 18)
         case .meter: return NSSize(width: 8, height: 18)
         default: return NSSize(width: 18, height: 18)
@@ -222,7 +242,8 @@ enum StatusLightsRenderer {
         style: StatusLightStyle, lights: [StatusLightFrame], rotation: CGFloat = 0, isDark: Bool,
         template: Bool = false, scale: CGFloat = 1, counts: [Int]? = nil
     ) -> NSImage {
-        let size = style.canvas
+        let fallback = (0..<3).map { $0 < lights.count && lights[$0].level >= 0.5 ? 1 : 0 }
+        let size = style.isCounting ? style.canvas(counts: counts ?? fallback) : style.canvas
         let image = NSImage(size: NSSize(width: size.width * scale, height: size.height * scale))
         image.lockFocus()
         if let ctx = NSGraphicsContext.current?.cgContext {
@@ -230,7 +251,6 @@ enum StatusLightsRenderer {
             ctx.translateBy(x: StatusLightStyle.padding.width, y: StatusLightStyle.padding.height)
             let off: NSColor = template ? .black : (isDark ? .white : .black)
             if style.isCounting {
-                let fallback = (0..<3).map { $0 < lights.count && lights[$0].level >= 0.5 ? 1 : 0 }
                 CountLayout.draw(style: style, counts: counts ?? fallback, off: off, in: ctx)
             } else {
                 draw(style: style, lights: lights, rotation: rotation, off: off, in: ctx, size: style.contentSize)
@@ -444,7 +464,7 @@ final class StatusLightsView: NSView {
     func setStyle(_ style: StatusLightStyle) {
         guard style != self.style else { return }
         self.style = style
-        setFrameSize(style.canvas)
+        setFrameSize(style.canvas(counts: counts))
         build()
     }
 
@@ -591,8 +611,26 @@ final class StatusLightsView: NSView {
         layoutCounts(animated: animated)
     }
 
+    /// Drawing area for the counts shown now (Pills widens with many sessions).
+    var currentContent: NSSize { style.contentSize(counts: counts) }
+
+    /// Called when Pills changes width, so the status item's placeholder image follows.
+    var onCanvasChange: (() -> Void)?
+
     private func layoutCounts(animated: Bool) {
         let items = CountLayout.items(style: style, counts: counts)
+        let canvas = style.canvas(counts: counts)
+        if frame.size != canvas {
+            let content = currentContent
+            setFrameSize(canvas)
+            withoutActions {
+                container.bounds = CGRect(origin: .zero, size: content)
+                container.position = CGPoint(
+                    x: StatusLightStyle.padding.width + content.width / 2,
+                    y: StatusLightStyle.padding.height + content.height / 2)
+            }
+            onCanvasChange?()
+        }
         var seen = Set<String>()
         CATransaction.begin()
         CATransaction.setDisableActions(!animated)
@@ -692,7 +730,8 @@ final class StatusLightsView: NSView {
         case .pill(let rect):
             layer.bounds = CGRect(origin: .zero, size: rect.size)
             layer.position = CGPoint(x: rect.midX, y: rect.midY)
-            layer.cornerRadius = min(rect.width, rect.height) / 2
+            layer.cornerRadius = CountLayout.pillCornerRadius(rect, style: style)
+            layer.cornerCurve = style == .pillsF ? .continuous : .circular
         case .dot(let center, let size):
             guard let shape = layer as? CAShapeLayer else { return }
             // The path itself is scaled (not the layer), so the shape stays sharp at any size.
@@ -844,7 +883,7 @@ final class StatusLightsView: NSView {
             busyLayer = bar
         }
         // Half-point steps: session ticks call this often and must not re-animate a sub-pixel change.
-        let width = (max(1.5, style.contentSize.width * min(max(fraction, 0), 1)) * 2).rounded() / 2
+        let width = (max(1.5, currentContent.width * min(max(fraction, 0), 1)) * 2).rounded() / 2
         guard bar.bounds.width != width else { return }
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.6)
@@ -903,7 +942,7 @@ final class StatusLightsView: NSView {
         decorLayers = []
         countLayers = [:]
         quietLayer = nil
-        let content = style.contentSize
+        let content = currentContent
         withoutActions {
             container.bounds = CGRect(origin: .zero, size: content)
             container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
@@ -1193,6 +1232,7 @@ final class StatusLightsAnimator {
         view = StatusLightsView(style: StatusLightSettings.shared.style)
         view.autoresizingMask = []
         button.addSubview(view)
+        view.onCanvasChange = { [weak self] in self?.installPlaceholder() }
         settings.$style.dropFirst().removeDuplicates()
             .sink { [weak self] style in
                 DispatchQueue.main.async {
@@ -1294,7 +1334,7 @@ final class StatusLightsAnimator {
     }
 
     /// Sessions per state: needs input, running, unseen ended. Light styles use on / off; count
-    /// styles show one mark per session (up to 3 per state).
+    /// styles show one mark per session (up to 9; scenes 3 per state).
     func update(counts: [Int]) {
         let input = counts.first ?? 0 > 0
         if input != actual[0] { inputSince = input ? Date() : nil }
@@ -1308,9 +1348,9 @@ final class StatusLightsAnimator {
             if counts[1] > 0 { runningStoppedAt = nil }
             if isNews, settings.enabled, settings.sounds {
                 if counts[0] > previous[0] {
-                    Alerts.play("Glass")
+                    Chimes.play(.input)
                 } else if counts[2] > previous[2] {
-                    Alerts.play("Tink")
+                    Chimes.play(.done)
                 }
             }
             // Claude marks Done a few seconds after its run stops, so the end can arrive on a later tick.
@@ -1368,7 +1408,7 @@ final class StatusLightsAnimator {
 
     private func installPlaceholder() {
         guard let button, settings.enabled else { return }
-        let image = NSImage(size: view.style.canvas)
+        let image = NSImage(size: view.frame.size)
         image.isTemplate = true
         image.accessibilityDescription = "MenuTools"
         button.image = image

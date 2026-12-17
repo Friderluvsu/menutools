@@ -20,7 +20,7 @@ The panel is a key-capable `NSPanel` without `.nonactivatingPanel` (see AGENTS r
 | Open | Panel visible, `startOutsideClickMonitor()` installed for `leftMouseDown`, `rightMouseDown`, `leftMouseDragged`, `leftMouseUp`. |
 | Press tracking | `outsidePressActive == true`, with the press point, the drag pasteboard `changeCount` at press time, a `moved` flag (over 4 pt) and a `dragged` flag (pasteboard changed). |
 
-`showPanel` → Open. `hidePanel` → Closed. `hidePanel` is idempotent: it runs only when `isPanelOpen` or the window is visible, and it always stops the monitor and calls `onPopoverDidClose`.
+`showPanel` → Open. `hidePanel` → Closed. Both set `AppState.panelVisible`; the dashboard's `dashboardOnScreen` is false while it is false, so the Sessions summary border stops rotating in the hidden, still-mounted panel. `hidePanel` is idempotent: it runs only when `isPanelOpen` or the window is visible, and it always stops the monitor and calls `onPopoverDidClose`.
 
 ## Transitions
 
@@ -36,7 +36,9 @@ The panel is a key-capable `NSPanel` without `.nonactivatingPanel` (see AGENTS r
 | `Esc` in panel | panel is key | `hidePanel()` (key code 53). |
 | Drag enters status icon | panel closed, 0.15 s since close | `showPanel(activate: false)`: `orderFrontRegardless`, no `NSApp.activate`, so the drag session is undisturbed. The icon returns `[]` from `draggingEntered`, so it never takes the drop. |
 | Drop into panel (converter, shelf card) | panel visible | `focusPanelAfterDrop()`: after one run-loop turn, `NSApp.activate` and `makeKey`, so Esc and clicks work. |
-| Converter file chooser closed | panel hidden by resign-key | `reopenPanelIfHidden()` shows the panel again. |
+| File chooser closed (converter, alarm sound, layout app) | panel hidden by resign-key | `reopenPanelIfHidden()` shows the panel again under the same item with `keepPage: true`: no page request, so Settings stays open even when the Sessions item exists (a request for the dashboard used to close it). |
+
+**Pinned** (header pin, `AppState.panelPinned`): `handleOutsideMouse` and `didResignKey` return at once, so no outside press, right press or focus loss closes the panel. The pin also sets `.floating` level and `.canJoinAllSpaces` (unpinned: `.popUpMenu`, `.moveToActiveSpace`). Esc and the status icon still call `hidePanel()`, which clears the pin.
 
 `shouldIgnoreOutsideEvent()` returns true when `isMouseDownOnButton` is set, within 0.15 s of showing, or when the click is on the status button. The status button's own click is always handled by the toggle, never by the monitor.
 
@@ -52,5 +54,5 @@ The panel is a key-capable `NSPanel` without `.nonactivatingPanel` (see AGENTS r
 
 ## Known gaps and manual checks
 - If the drag session swallows the final mouse-up, the panel stays open until the next outside click. The press then restarts normally.
-- A modal `NSOpenPanel` opened from the panel with no button held closes it through the resign-key rule. The converter path is handled by `reopenPanelIfHidden`. Other flows are not.
+- A modal `NSOpenPanel` opened from the panel with no button held closes it through the resign-key rule. The converter, alarm sound and window layout pickers call `reopenPanelIfHidden`. Other flows (the Shelf folder chooser) do not.
 - Not covered by automated tests. Check by hand with `make run`: drag an audio file from Finder onto the converter; drag a file over the status icon with the panel closed; click outside with a plain click and with a right click; press Esc.

@@ -6,6 +6,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
     case aiLimits
     case sessions
     case toggles
+    case layouts
     case converter
     case shelf
     case clipboard
@@ -18,6 +19,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         case .aiLimits: return "AI Limits"
         case .sessions: return "Sessions"
         case .toggles: return "Quick toggles"
+        case .layouts: return "Window layouts"
         case .converter: return "Converter"
         case .shelf: return "Shelf"
         case .clipboard: return "Clipboard"
@@ -30,6 +32,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         case .aiLimits: return "sparkles"
         case .sessions: return "rectangle.stack"
         case .toggles: return "switch.2"
+        case .layouts: return "rectangle.split.3x1"
         case .converter: return "arrow.triangle.2.circlepath"
         case .shelf: return "tray.full"
         case .clipboard: return "doc.on.clipboard"

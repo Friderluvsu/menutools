@@ -83,6 +83,8 @@ public final class SMCDriver: @unchecked Sendable {
     
     private var conn: io_connect_t = 0
     private let lock = NSLock()
+    /// Type and size per key, guarded by `lock`.
+    private var keyInfoCache: [String: (size: UInt32, type: String)] = [:]
     
     public var isAvailable: Bool { conn != 0 }
     
@@ -142,15 +144,23 @@ public final class SMCDriver: @unchecked Sendable {
         
         var input = SMCParamStruct()
         var output = SMCParamStruct()
-        input.key = fourCharCode(keyStr)
-        input.data8 = 9 // SMC_CMD_READ_KEYINFO
-        
-        guard smcCall(input: &input, output: &output) == kIOReturnSuccess && output.result == 0 else {
-            return nil
+        let size: UInt32
+        let type: String
+        // A key's type and size never change: one SMC call per read instead of two.
+        if let known = keyInfoCache[keyStr] {
+            (size, type) = known
+        } else {
+            input.key = fourCharCode(keyStr)
+            input.data8 = 9 // SMC_CMD_READ_KEYINFO
+
+            guard smcCall(input: &input, output: &output) == kIOReturnSuccess && output.result == 0 else {
+                return nil
+            }
+
+            size = output.dataSize
+            type = stringFromFourCharCode(output.dataType)
+            keyInfoCache[keyStr] = (size, type)
         }
-        
-        let size = output.dataSize
-        let type = stringFromFourCharCode(output.dataType)
         
         input = SMCParamStruct()
         output = SMCParamStruct()

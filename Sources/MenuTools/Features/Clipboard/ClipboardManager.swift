@@ -123,12 +123,38 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
     }
 }
 
+/// What the ⌥⌘V window shows: the query, the filtered clips and the selected row. Kept apart
+/// from `ClipboardManager` so typing re-renders only that window: with these on the manager, every
+/// key also rebuilt the dashboard's clipboard card in the hidden panel.
+@MainActor
+final class ClipboardHUDState: ObservableObject {
+    @Published var query: String = "" {
+        didSet { if query != oldValue { onQueryChange?() } }
+    }
+    @Published var selectedIndex: Int = 0
+    @Published fileprivate(set) var items: [ClipboardItem] = []
+    /// Set on each open. Rows compare it, so their "4m ago" is redrawn then and not while typing.
+    @Published var openedAt = Date()
+    fileprivate var onQueryChange: (() -> Void)?
+}
+
 @MainActor
 final class ClipboardManager: ObservableObject {
     @Published var items: [ClipboardItem] = []
-    @Published var searchQuery: String = ""
-    @Published var isHUDVisible: Bool = false
-    @Published var selectedIndex: Int = 0
+    let hud = ClipboardHUDState()
+    /// Not published: nothing draws from it.
+    var isHUDVisible: Bool = false
+
+    var searchQuery: String {
+        get { hud.query }
+        set { hud.query = newValue }
+    }
+    var selectedIndex: Int {
+        get { hud.selectedIndex }
+        set { if hud.selectedIndex != newValue { hud.selectedIndex = newValue } }
+    }
+    /// The clips matching the query, pinned first.
+    var visibleItems: [ClipboardItem] { hud.items }
     @Published var maxHistoryItems: Int = 100
     @Published var captureImages: Bool = true {
         didSet { UserDefaults.standard.set(captureImages, forKey: Self.captureImagesKey) }
@@ -152,13 +178,10 @@ final class ClipboardManager: ObservableObject {
     /// Newest unpinned image items kept.
     private static let maxImageItems = 20
 
-    /// Filtered list, recomputed only when items or the (debounced) query change — not on every view update.
-    @Published private(set) var visibleItems: [ClipboardItem] = []
-
     private var lastChangeCount: Int = 0
     private var timerCancellable: AnyCancellable?
     private var visibleItemsCancellable: AnyCancellable?
-    /// The query `visibleItems` was last filtered with.
+    /// The trimmed, lowercased query `hud.items` was last filtered with.
     private var filteredQuery: String = ""
     private var terminateObserver: NSObjectProtocol?
     private var pendingSave: DispatchWorkItem?
@@ -211,35 +234,36 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    /// The filter runs in the same turn as the key press (a substring pass over the history takes
+    /// well under a millisecond), so there is no debounce to wait for.
     private func startFiltering() {
-        let debouncedQuery =
-            $searchQuery
-            .removeDuplicates()
-            .debounce(for: .milliseconds(120), scheduler: RunLoop.main)
-
-        visibleItemsCancellable = Publishers.CombineLatest($items, debouncedQuery)
-            .sink { [weak self] items, query in
-                guard let self else { return }
-                self.filteredQuery = query
-                self.visibleItems = self.filter(items, query: query)
-            }
-        visibleItems = sortedItems(items)
+        hud.onQueryChange = { [weak self] in
+            guard let self else { return }
+            self.refilter(self.items)
+            self.selectedIndex = 0
+        }
+        // `$items` fires before the property is set, so the new list is passed along.
+        visibleItemsCancellable = $items.dropFirst().sink { [weak self] items in
+            self?.refilter(items, itemsChanged: true)
+        }
+        refilter(items, itemsChanged: true)
     }
 
-    /// Catches `visibleItems` up with the query right away, so a key pressed within the debounce
-    /// window acts on the list the user is about to see, not the stale one.
-    func flushFilter() {
-        guard searchQuery != filteredQuery else { return }
-        filteredQuery = searchQuery
-        visibleItems = filter(items, query: searchQuery)
-    }
+    /// Kept for callers that act on a key press: the list is always current now.
+    func flushFilter() {}
 
-    /// Case-insensitive substring search without copying each clip's text.
-    private func filter(_ list: [ClipboardItem], query raw: String) -> [ClipboardItem] {
-        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return sortedItems(list) }
-        let matching = list.filter { $0.text.range(of: query, options: .caseInsensitive) != nil }
-        return sortedItems(matching)
+    private func refilter(_ list: [ClipboardItem], itemsChanged: Bool = false) {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard itemsChanged || query != filteredQuery else { return }
+        // A longer query can only narrow what the shorter one matched.
+        let narrowing = !itemsChanged && !filteredQuery.isEmpty && query.hasPrefix(filteredQuery)
+        let source = narrowing ? hud.items : list
+        filteredQuery = query
+        // `items` is kept sorted (pinned first, newest first) and filtering keeps that order.
+        let result =
+            query.isEmpty
+            ? list : source.filter { $0.text.range(of: query, options: .caseInsensitive) != nil }
+        if result != hud.items { hud.items = result }
     }
 
     func startMonitoring() {

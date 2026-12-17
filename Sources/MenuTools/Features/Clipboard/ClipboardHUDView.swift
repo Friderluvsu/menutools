@@ -4,11 +4,19 @@ import SwiftUI
 /// The ⌥⌘V history window. Drawn with the selected theme (backdrop, fills, accent, corner scale).
 struct ClipboardHUDView: View {
     @Environment(\.appTheme) private var theme
-    @ObservedObject var clipboardManager: ClipboardManager
+    /// Not observed: the window draws from `hud` only, so a new copy or a pin re-renders it
+    /// through the filtered list and nothing else on the manager does.
+    let clipboardManager: ClipboardManager
+    @ObservedObject private var hud: ClipboardHUDState
     @State private var showClearConfirm: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     static let size = NSSize(width: 480, height: 380)
+
+    init(clipboardManager: ClipboardManager) {
+        self.clipboardManager = clipboardManager
+        _hud = ObservedObject(wrappedValue: clipboardManager.hud)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -110,13 +118,10 @@ struct ClipboardHUDView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("Search clipboard history...", text: $clipboardManager.searchQuery)
+            TextField("Search clipboard history...", text: $hud.query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .focused($isSearchFocused)
-                .onChange(of: clipboardManager.searchQuery) {
-                    clipboardManager.selectedIndex = 0
-                }
 
             if !clipboardManager.searchQuery.isEmpty {
                 Button(action: { clipboardManager.searchQuery = "" }) {
@@ -159,7 +164,8 @@ struct ClipboardHUDView: View {
 
     @ViewBuilder
     private var list: some View {
-        let items = clipboardManager.visibleItems
+        let items = hud.items
+        let selected = hud.selectedIndex
         if items.isEmpty {
             VStack(spacing: 8) {
                 Spacer()
@@ -175,24 +181,28 @@ struct ClipboardHUDView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 3) {
+                    // Lazy and equatable: a key press builds only the rows on screen, and a row
+                    // whose clip, place and selection are unchanged is not evaluated again.
+                    LazyVStack(spacing: 3) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                             ClipboardItemRow(
                                 item: item,
                                 index: index,
-                                isSelected: index == clipboardManager.selectedIndex,
+                                isSelected: index == selected,
+                                openedAt: hud.openedAt,
                                 onSelect: { clipboardManager.copyAndPaste(item: item) },
                                 onPinToggle: { clipboardManager.togglePin(id: item.id) },
                                 onDelete: { clipboardManager.deleteItem(id: item.id) },
                                 icon: clipboardManager.icon(for: item)
                             )
+                            .equatable()
                             .id(item.id)
                         }
                     }
                     .padding(.vertical, 6)
                     .padding(.horizontal, 8)
                 }
-                .onChange(of: clipboardManager.selectedIndex) { _, newIndex in
+                .onChange(of: selected) { _, newIndex in
                     // No anchor: scrolls the least needed to show the row, and not at all while it
                     // is already visible. Centring on every step made the list lurch.
                     if newIndex >= 0 && newIndex < items.count {

@@ -131,3 +131,41 @@ Measured with `--panel-open-diagnose` (case E is this path):
 | `after_ms` (after the first frame) | 25–106 ms: fan SMC read 5–73 ms, Codex process walk 9–12 ms, Cursor up to 32 ms, Antigravity up to 17 ms | 7–11 ms (mostly the key change) |
 
 The scans after the first frame still stalled the page fades, which SwiftUI animates on the main thread. Codex, Cursor and Antigravity now read on background work for timer ticks and the panel opening; the fan read has its own queue. What remains is SwiftUI's own update of the mounted page stack (dashboard, Sessions, Settings), about 30–45 ms per page switch, and the key change re-checking an `NSSlider` in hidden Settings (5–13 ms, after the first frame).
+
+## Idle CPU with many live sessions (2026-11-30)
+
+Reported as a general "make it smooth" audit. With 16 live Claude sessions (4 running), Cursor and two Antigravity chats, the panel closed, the app averaged about 7% CPU (17.5 CPU minutes in 4 h 12 min). `sample` showed the 2 s watch ticks, not the main thread: Claude session load (re-decoding every session file, `attributesOfItem` on every subagent meta: `lstat` + `getxattr`), a full `proc_pidpath` walk of ~800 processes per CLI query per tick, transcript usage listing and stat'ing every subagent transcript of every session, Cursor re-parsing the `composerHeaders` blob of a 6 GB `state.vscdb` every 10 s while unchanged, `DiskSampler.read` on every history tick (wakes the CacheDelete purgeable-space service) and ~36 SMC temperature keys at two SMC calls each.
+
+| Steady state, panel closed | Before | After |
+| --- | --- | --- |
+| CPU (`ps` time over 2 min) | ~7% | ~1.9% |
+| Our code in a 15 s `sample` | ~1,100 ms | ~250 ms |
+
+Fixes: mtime caches for session files and subagent folder listings, plain `stat`; per-pid verdict cache in `ProcessLookup` (new pids only, matches re-verified, full walk every 30 s); subagent transcripts read only while the session is busy; Cursor scan reused without expiry while no chat is live and the file is unchanged; disk read only while the panel is open (15 s); answering SMC keys and key info cached. What remains is mostly the documented 2 s watch itself and the GPU counter (~8 ms per tick).
+
+Memory: physical footprint about 94 MB with this many sessions, steady across readings; `heap` shows mostly the prebuilt SwiftUI graph (dashboard, Sessions page, six Settings pages; ~8.7k `.help` style elements). Message ids in transcript usage are now 64-bit hashes instead of strings.
+
+## Clicks, dropdowns and animations (2026-12-10)
+
+Reported as "make it feel smooth". Every button, tab, drawer, fold, stat tile, Settings tab and dropdown of the panel was clicked on a fresh release build, with real mouse events and no accessibility queries (an accessibility client makes SwiftUI keep an accessibility graph, which inflates every update). Measure: the worst main-thread frame delay in the 1.5 s after each click, from a display link on the panel (`MT_FRAME_LOG`, below).
+
+| Click | Before | After |
+| --- | --- | --- |
+| Dashboard to Sessions | 375 ms | 35–100 ms |
+| Sessions filter tabs | 66–349 ms | 17–83 ms |
+| Session row details, open / close | 133 / 146 ms | 44–55 / 28 ms |
+| Unfold ten idle sessions | 500–815 ms | 125–133 ms |
+| Back to the dashboard | 223 ms | 25–50 ms |
+| Stat pages, open / back | 165–200 / 98–185 ms | 38–93 / 23–43 ms |
+| Settings, open | 383 ms | 50–77 ms |
+| Settings tabs | 20–36 ms | 0–60 ms |
+
+Two causes. Settings, kept mounted hidden so the gear click is a fade only, was part of the panel's SwiftUI graph, so every click and animation frame anywhere in the panel also updated its six pages (measured: removing it alone cut Sessions clicks to about a third). It now lives in its own hosting view (`IsolatedHost`, `Views/IsolatedHost.swift`), built once and updated only by what it observes; while hidden it takes no clicks (`hitTest` returns nil, so hidden AppKit controls such as the Port stepper cannot catch a click meant for a dashboard tile) and exposes no accessibility elements. Second, every session row built its detail drawer twice (a visible copy and a hidden one to measure) whether open or not, so 15 rows carried 30 detail lists, including log viewers reloading on a timer, and unfolding ten idle rows built twenty. The drawer content now exists only while open or folding shut (0.4 s); it measures the visible copy and eases open from the first measure.
+
+Dropdowns: the converter's format menu (MP4 ...) opened only on its title text, not the rest of its box. The whole box is now the label (`.menuStyle(.button)` with a plain button style). All other menus (Settings pickers, provider visibility) opened and closed on the first click; Esc closes an open menu without closing the panel.
+
+Profiling note: `sample` reported the main thread idle during these stalls while `top` showed 95% CPU; `xcrun xctrace record --template 'Time Profiler' --attach <pid>` (and the `SwiftUI` template for per-view update counts) showed the real work. Recording with `screencapture -v` and reading frame times with `ffprobe` confirms what a user sees.
+
+Test hooks (`App/PanelFrameLog.swift`, inert unless set): `MT_PANEL_TOP_LEFT="x,y"` pins the panel's top-left corner (Cocoa screen points) so scripts can click fixed coordinates even when the status item sits behind the notch; `MT_FRAME_LOG=<path>` appends `epoch delay_ms` for each late display frame while the panel is on screen.
+
+Left as is: the first unfold of idle rows still builds those rows (about 125 ms for ten); Settings keeps the height of its tallest page, so short pages (Network) show empty space under them, by design (switching tabs never resizes the window).

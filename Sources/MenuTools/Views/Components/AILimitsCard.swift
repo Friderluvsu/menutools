@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Compact AI limits: one ~26pt row per provider with its two most constrained windows.
+/// Compact AI limits: one ~26pt row per provider with its most constrained windows.
+/// Two sit side by side; three (Claude: Session, Week, Week <model>) stack as aligned lines.
 struct AILimitsCard: View {
     @ObservedObject var manager: AILimitsManager
 
@@ -184,9 +185,16 @@ private struct AIProviderRow: View {
             ProgressView().controlSize(.mini)
         case .ok:
             if let usage, !usage.windows.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(Self.topWindows(usage.windows)) { window in
-                        AIWindowCell(window: window, now: now)
+                let shown = Self.topWindows(usage.windows)
+                Group {
+                    if shown.count > 2 {
+                        AIWindowLines(windows: shown, now: now)
+                    } else {
+                        HStack(spacing: 8) {
+                            ForEach(shown) { window in
+                                AIWindowCell(window: window, now: now)
+                            }
+                        }
                     }
                 }
                 .opacity(usage.isStale ? 0.55 : 1)
@@ -243,16 +251,16 @@ private struct AIProviderRow: View {
             .truncationMode(.tail)
     }
 
-    /// The two most constrained windows, kept in their original order.
-    static func topWindows(_ windows: [AIUsageWindow]) -> [AIUsageWindow] {
-        guard windows.count > 2 else { return windows }
+    /// The most constrained windows (`limit`), kept in their original order.
+    static func topWindows(_ windows: [AIUsageWindow], limit: Int = 3) -> [AIUsageWindow] {
+        guard windows.count > limit else { return windows }
         return windows.enumerated()
             .sorted {
                 $0.element.usedFraction != $1.element.usedFraction
                     ? $0.element.usedFraction > $1.element.usedFraction
                     : $0.offset < $1.offset
             }
-            .prefix(2)
+            .prefix(limit)
             .sorted { $0.offset < $1.offset }
             .map(\.element)
     }
@@ -304,11 +312,45 @@ private struct AIWindowCell: View {
     }
 
     /// Neutral by default; only highlights when a limit is close.
-    private var barColor: Color {
-        switch window.usedFraction {
+    private var barColor: Color { AIWindowCell.barColor(window.usedFraction) }
+
+    static func barColor(_ usedFraction: Double) -> Color {
+        switch usedFraction {
         case 0.9...: return .red
         case 0.75...: return .orange
         default: return Color.primary.opacity(0.45)
+        }
+    }
+}
+
+/// Three or more windows: one line each (label, bar, percent, reset) with the columns aligned,
+/// so the bars stay long instead of three cramped cells.
+private struct AIWindowLines: View {
+    let windows: [AIUsageWindow]
+    let now: Date
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 1) {
+            ForEach(windows) { window in
+                let color = AIWindowCell.barColor(window.usedFraction)
+                GridRow {
+                    Text(window.label)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    MiniBar(fraction: window.usedFraction, color: color, height: 2.5)
+                    Text("\(Int((window.usedFraction * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(window.usedFraction >= 0.75 ? color : .primary)
+                        .gridColumnAlignment(.trailing)
+                    Text(AIResetFormatter.short(until: window.resetsAt, now: now))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .gridColumnAlignment(.trailing)
+                }
+            }
         }
     }
 }

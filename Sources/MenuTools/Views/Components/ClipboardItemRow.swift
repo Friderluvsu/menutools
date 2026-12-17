@@ -3,18 +3,26 @@ import SwiftUI
 
 /// One clip in the HUD list. The row is a fixed height and its trailing slot is a fixed size, so
 /// hovering swaps the meta text for the buttons without moving anything.
-struct ClipboardItemRow: View {
+struct ClipboardItemRow: View, Equatable {
     @Environment(\.appTheme) private var theme
 
     let item: ClipboardItem
     let index: Int
     let isSelected: Bool
+    /// When the window was opened; only compared, so the times are redrawn on each open.
+    var openedAt = Date.distantPast
     let onSelect: () -> Void
     let onPinToggle: () -> Void
     let onDelete: () -> Void
     var icon: NSImage?
 
     @State private var isHovered: Bool = false
+
+    /// The closures are left out: they act on the clip's id, which is compared through `item`.
+    nonisolated static func == (lhs: ClipboardItemRow, rhs: ClipboardItemRow) -> Bool {
+        lhs.index == rhs.index && lhs.isSelected == rhs.isSelected && lhs.openedAt == rhs.openedAt
+            && lhs.item == rhs.item && lhs.icon === rhs.icon
+    }
 
     private static let height: CGFloat = 30
     private static let trailingWidth: CGFloat = 112

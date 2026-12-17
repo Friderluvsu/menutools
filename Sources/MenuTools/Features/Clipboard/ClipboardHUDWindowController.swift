@@ -44,6 +44,7 @@ final class ClipboardHUDWindowController {
 
         manager.searchQuery = ""
         manager.selectedIndex = 0
+        manager.hud.openedAt = Date()
         manager.isHUDVisible = true
 
         if window == nil {

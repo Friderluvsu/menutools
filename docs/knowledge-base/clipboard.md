@@ -43,3 +43,6 @@ Plain paste snapshots every pasteboard item's data by type, writes the bare stri
 ## Settings (Settings → General → Clipboard)
 
 UserDefaults: `ClipboardCaptureImages` (on), `ClipboardCaptureFiles` (on), `ClipboardPlainPasteHotkey` (off).
+
+## Search (⌥⌘V window)
+The query, the filtered clips and the selected row are in `ClipboardHUDState` (`ClipboardManager.hud`). The window observes only that object. The filter is a case-insensitive substring pass over `text`, run in the same turn as the key press; a longer query filters the previous result. The list is a `LazyVStack` of equatable rows, so a key press builds only the rows on screen. Row times ("4m ago") are redrawn on each open (`openedAt`), not while typing. Before this the query was `@Published` on the manager with a 120 ms debounce: each key re-rendered all rows twice and the dashboard's clipboard card in the hidden panel.

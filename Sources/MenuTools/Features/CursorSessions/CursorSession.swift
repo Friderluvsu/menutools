@@ -127,8 +127,10 @@ enum CursorSessionFiles {
         // Unchanged database and WAL: reuse the last read. It expires after `reuseLimit` because the
         // running and waiting windows depend on the clock, not only on the file.
         let signature = fileSignature()
+        // With no live chat the clock cannot change the result (time only ends running / waiting
+        // states), so an unchanged database is not re-parsed at all.
         if let lastScan, let signature, lastScan.signature == signature,
-            now.timeIntervalSince(lastScan.at) < reuseLimit
+            lastScan.scan.live.isEmpty || now.timeIntervalSince(lastScan.at) < reuseLimit
         {
             return lastScan.scan
         }

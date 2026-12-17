@@ -302,6 +302,11 @@ final class MediaConverterManager: ObservableObject {
                         self.tasks[currentIndex].status = .completed(outputURL: outputURL)
                         self.sendNativeNotification(title: "Conversion Completed", body: outputURL.lastPathComponent)
                     } else {
+                        // A failed run leaves a truncated output file behind. Never the input itself:
+                        // a .gif dropped in GIF mode names its own path as the output, and ffmpeg refuses.
+                        if exitCode != 0, outputURL.standardizedFileURL.path != URL(fileURLWithPath: inputPath).standardizedFileURL.path {
+                            try? FileManager.default.removeItem(at: outputURL)
+                        }
                         self.tasks[currentIndex].status = .failed(error: "Conversion failed (Code \(exitCode))")
                     }
                 }

@@ -170,9 +170,10 @@ private enum CodexThreadDB {
         let files = names.filter { $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") }
         let url = files.compactMap { name -> (URL, Date)? in
             let file = dir.appendingPathComponent(name)
+            var info = stat()
             let modified =
-                (try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
-                ?? .distantPast
+                stat(file.path, &info) == 0
+                ? Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)) : Date.distantPast
             return (file, modified)
         }.max { $0.1 < $1.1 }?.0
         return url

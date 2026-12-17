@@ -258,7 +258,7 @@ final class CursorSessionsManager: ObservableObject {
 
     private func notifyInput(_ item: CursorSession) {
         SessionNotifier.post(
-            title: "Cursor needs input", name: item.name, project: item.project, identifier: "cursor-input-\(item.id)")
+            title: "Cursor needs input", name: item.name, project: item.project, identifier: "cursor-input-\(item.id)", event: .input)
     }
 
     private func notify(_ item: CursorEndedSession) {

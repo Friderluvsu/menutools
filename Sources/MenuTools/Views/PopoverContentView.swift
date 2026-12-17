@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Panel root. Holds only page / picker / toast state and does not observe AppState:
@@ -6,7 +7,8 @@ import SwiftUI
 /// The panel is sized to the reported content height (no scrolling on the dashboard).
 struct PopoverContentView: View {
     let appState: AppState
-    var onHeightChange: (@MainActor (CGFloat) -> Void)?
+    /// Natural height, and which page it belongs to: true Sessions, false the dashboard, nil Settings or a stat page.
+    var onHeightChange: (@MainActor (CGFloat, Bool?) -> Void)?
     @State private var copiedNotice: String?
     @State private var toastToken = 0
     @State private var showSettings: Bool
@@ -40,7 +42,7 @@ struct PopoverContentView: View {
         showAntiSleepPicker: Bool = false,
         antiSleepPickerMode: AntiSleepManager.Mode = .awake,
         openSessionDetail: String? = nil,
-        onHeightChange: (@MainActor (CGFloat) -> Void)? = nil
+        onHeightChange: (@MainActor (CGFloat, Bool?) -> Void)? = nil
     ) {
         self.appState = appState
         self.onHeightChange = onHeightChange
@@ -108,7 +110,9 @@ struct PopoverContentView: View {
         }
         .modifier(PanelFrame())
         .onPreferenceChange(PanelHeightKey.self) { height in
-            MainActor.assumeIsolated { onHeightChange?(height) }
+            MainActor.assumeIsolated {
+                onHeightChange?(height, showSettings || showStat ? nil : showSessions)
+            }
         }
         .onAppear {
             if showSessions {
@@ -166,15 +170,21 @@ struct PopoverContentView: View {
             sessionCrossfade
                 .opacity(1 - settingsOpacity)
                 .allowsHitTesting(!showSettings)
+                .accessibilityHidden(showSettings)
 
             if settingsMounted {
-                SettingsTabView(appState: appState)
-                    .padding(MacToolsTheme.outerPadding)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .reportsSessionPageHeight("settings")
-                    .opacity(settingsOpacity)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .allowsHitTesting(showSettings)
+                IsolatedHost(interactive: showSettings) { [appState] in
+                    SettingsTabView(appState: appState)
+                        .padding(MacToolsTheme.outerPadding)
+                        .frame(width: MacToolsTheme.popoverWidth)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .fixedSize()
+                .reportsSessionPageHeight("settings")
+                .opacity(settingsOpacity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(showSettings)
+                .accessibilityHidden(!showSettings)
             }
         }
         .frame(maxWidth: .infinity, alignment: .top)
@@ -185,26 +195,31 @@ struct PopoverContentView: View {
 
     private var sessionCrossfade: some View {
         ZStack(alignment: .top) {
-            DashboardView(
-                appState: appState,
-                toast: showToast,
-                openAntiSleepPicker: { mode in
-                    antiSleepPickerMode = mode
-                    showAntiSleepPicker = true
-                },
-                openFanPicker: { openStat(.fan) },
-                openSessions: { openSessions() },
-                openStat: openStat
-            )
+            DashboardOnScreenHost(
+                panelVisible: appState.panelVisible,
+                onPage: !showSessions && !showStat && !showSettings
+            ) {
+                DashboardView(
+                    appState: appState,
+                    toast: showToast,
+                    openAntiSleepPicker: { mode in
+                        antiSleepPickerMode = mode
+                        showAntiSleepPicker = true
+                    },
+                    openFanPicker: { openStat(.fan) },
+                    openSessions: { openSessions() },
+                    openStat: openStat
+                )
+            }
             .padding(MacToolsTheme.outerPadding)
             .fixedSize(horizontal: false, vertical: true)
             .reportsSessionPageHeight("dashboard")
-            .environment(\.dashboardOnScreen, !showSessions && !showStat && !showSettings)
             .opacity(1 - max(sessionsOpacity, statOpacity))
             .animation(SessionDashboardLayout.pageAnimation, value: sessionsOpacity)
             .animation(SessionDashboardLayout.pageAnimation, value: statOpacity)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .allowsHitTesting(!showSessions && !showStat)
+            .accessibilityHidden(showSessions || showStat)
 
             if sessionsMounted {
                 SessionsPage(
@@ -222,6 +237,7 @@ struct PopoverContentView: View {
                 .animation(SessionDashboardLayout.pageAnimation, value: sessionsOpacity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(showSessions && !showStat)
+                .accessibilityHidden(!showSessions || showStat)
             }
 
             if statMounted, let statTopic {
@@ -238,6 +254,7 @@ struct PopoverContentView: View {
                 .animation(SessionDashboardLayout.pageAnimation, value: statOpacity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(showStat)
+                .accessibilityHidden(!showStat)
                 .id(statTopic)
             }
         }
@@ -437,6 +454,32 @@ struct PopoverContentView: View {
     }
 }
 
+/// Sets `dashboardOnScreen`: the dashboard is the page shown and the panel is open. The prebuilt panel
+/// stays mounted while closed, and the Sessions summary border's endless rotation kept running in the
+/// hidden window. Holds the open state itself, so an open or close re-renders only the views that read
+/// the value, not the root or the dashboard sections.
+private struct DashboardOnScreenHost<Content: View>: View {
+    let panelVisible: CurrentValueSubject<Bool, Never>
+    let onPage: Bool
+    let content: Content
+    @State private var panelOpen: Bool
+
+    init(panelVisible: CurrentValueSubject<Bool, Never>, onPage: Bool, @ViewBuilder content: () -> Content) {
+        self.panelVisible = panelVisible
+        self.onPage = onPage
+        self.content = content()
+        _panelOpen = State(initialValue: panelVisible.value)
+    }
+
+    var body: some View {
+        content
+            .environment(\.dashboardOnScreen, onPage && panelOpen)
+            .onReceive(panelVisible.removeDuplicates()) { open in
+                if panelOpen != open { panelOpen = open }
+            }
+    }
+}
+
 // MARK: - Header
 
 /// Title + system actions as icon buttons. Follows only the icon style (not all of AppState, which
@@ -444,20 +487,21 @@ struct PopoverContentView: View {
 private struct PanelHeader: View {
     @Environment(\.appTheme) private var theme
     let appState: AppState
-    @State private var iconSymbol: String?
+    @State private var iconStyle: MenuBarIconStyle?
+    @State private var openToken = 0
     @ObservedObject var systemUtils: SystemUtilsManager
     let isSettings: Bool
     let isSessions: Bool
     var statTitle: String?
     let onTrailing: () -> Void
     @State private var secretTaps: [Date] = []
+    @State private var pinned = false
 
     private var showsBack: Bool { isSettings || isSessions || statTitle != nil }
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: iconSymbol ?? appState.menuBarIconStyle.symbolName)
-                .font(.system(size: 11, weight: .regular))
+            headerIcon
                 .foregroundStyle(theme.isFeatured ? AnyShapeStyle(.secondary) : AnyShapeStyle(theme.accent))
                 .frame(width: 22, height: 22)
                 .background(theme.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: theme.radius(6)))
@@ -483,6 +527,13 @@ private struct PanelHeader: View {
                 .transition(.opacity)
             }
             HeaderIconButton(
+                symbol: pinned ? "pin.fill" : "pin",
+                help: pinned ? "Unpin" : "Pin: stay open on top",
+                active: pinned
+            ) {
+                appState.panelPinned.send(!pinned)
+            }
+            HeaderIconButton(
                 symbol: showsBack ? "xmark" : "gearshape",
                 help: showsBack ? "Back" : "Settings",
                 action: onTrailing
@@ -492,7 +543,24 @@ private struct PanelHeader: View {
         .padding(.horizontal, MacToolsTheme.outerPadding + 2)
         .frame(height: 34)
         .onReceive(appState.$menuBarIconStyle.removeDuplicates()) { style in
-            if iconSymbol != style.symbolName { iconSymbol = style.symbolName }
+            if iconStyle != style { iconStyle = style }
+        }
+        .onReceive(appState.panelPinned.removeDuplicates()) { value in
+            if pinned != value { pinned = value }
+        }
+        // Only an animated icon listens to the panel opening, so a static one re-renders nothing.
+        .onReceive((iconStyle ?? appState.menuBarIconStyle).isAnimated ? appState.panelOpened.eraseToAnyPublisher() : Empty().eraseToAnyPublisher()) {
+            openToken &+= 1
+        }
+    }
+
+    @ViewBuilder private var headerIcon: some View {
+        let style = iconStyle ?? appState.menuBarIconStyle
+        if style == .tiles {
+            TilesGlyph(side: 12, openToken: openToken)
+        } else {
+            Image(systemName: style.symbolName)
+                .font(.system(size: 11, weight: .regular))
         }
     }
 
@@ -539,13 +607,15 @@ private struct HeaderIconButton: View {
     @Environment(\.appTheme) private var theme
     let symbol: String
     let help: String
+    /// Lit in the theme accent (the pin while on).
+    var active = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(active ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.secondary))
                 .frame(width: 24, height: 22)
                 .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(6)))
                 .contentShape(Rectangle())
@@ -602,17 +672,9 @@ private struct DashboardView: View {
                 openSessions: { openSessions() }
             )
         case .toggles:
-            VStack(spacing: MacToolsTheme.sectionSpacing) {
-                HStack(spacing: MacToolsTheme.sectionSpacing) {
-                    StayAwakeToggle(
-                        antiSleep: appState.antiSleep, restMode: appState.restMode, afterDone: appState.afterDone,
-                        openAwake: { openAntiSleepPicker(.awake) }, openLid: { openAntiSleepPicker(.lid) })
-                    LowPowerToggle(battery: appState.battery)
-                    VPNToggle(network: appState.network, monitor: appState.systemMonitor)
-                    SpoofToggle(network: appState.network, monitor: appState.systemMonitor)
-                    WhenDoneToggle(afterDone: appState.afterDone)
-                }
-            }
+            QuickTogglesSection(appState: appState, openAntiSleepPicker: openAntiSleepPicker)
+        case .layouts:
+            LayoutPresetsStrip()
         case .converter:
             ConverterCard(converter: appState.converter)
         case .shelf:
@@ -950,6 +1012,222 @@ private final class ClosureMenuItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
+/// The quick toggles in the style and order from Settings → Look (`QuickTogglesStore`), rows of five.
+/// Only this view observes the store, so a reorder does not rebuild the rest of the dashboard.
+private struct QuickTogglesSection: View {
+    let appState: AppState
+    let openAntiSleepPicker: (AntiSleepManager.Mode) -> Void
+    @ObservedObject private var store = QuickTogglesStore.shared
+
+    var body: some View {
+        VStack(spacing: MacToolsTheme.sectionSpacing) {
+            ForEach(Array(store.rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: MacToolsTheme.sectionSpacing) {
+                    ForEach(row) { tile in
+                        view(for: tile)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func view(for tile: QuickToggleTile) -> some View {
+        switch tile {
+        case .awake:
+            AntiSleepToggle(antiSleep: appState.antiSleep) { openAntiSleepPicker(.awake) }
+        case .lid:
+            ClosedLidToggle(antiSleep: appState.antiSleep) { openAntiSleepPicker(.lid) }
+        case .lowPower:
+            LowPowerToggle(battery: appState.battery)
+        case .vpn:
+            VPNToggle(network: appState.network, monitor: appState.systemMonitor)
+        case .spoof:
+            SpoofToggle(network: appState.network, monitor: appState.systemMonitor)
+        case .rest:
+            RestToggle(restMode: appState.restMode)
+        case .sleepDone:
+            SleepWhenDoneToggle(afterDone: appState.afterDone)
+        case .wakeDone:
+            WakeWhenDoneToggle(afterDone: appState.afterDone)
+        case .agentsAwake:
+            AgentsAwakeToggle(afterDone: appState.afterDone)
+        case .awakeMenu:
+            StayAwakeToggle(
+                antiSleep: appState.antiSleep, restMode: appState.restMode, afterDone: appState.afterDone,
+                openAwake: { openAntiSleepPicker(.awake) }, openLid: { openAntiSleepPicker(.lid) })
+        case .whenDoneMenu:
+            WhenDoneToggle(afterDone: appState.afterDone)
+        }
+    }
+}
+
+// MARK: Tiles (Z): one tile per switch
+
+/// Awake: no idle sleep, display kept on (optional). Closing the lid still sleeps.
+private struct AntiSleepToggle: View {
+    @ObservedObject var antiSleep: AntiSleepManager
+    let openPicker: () -> Void
+
+    var body: some View {
+        QuickToggle(
+            title: antiSleep.awakeOn ? antiSleep.statusText : "Awake",
+            icon: antiSleep.lastError == nil ? "cup.and.saucer" : "exclamationmark.triangle",
+            color: .orange,
+            isActive: antiSleep.awakeOn,
+            help: antiSleep.lastError
+                ?? (antiSleep.awakeOn ? "Awake on · click to stop" : "Keep the Mac and screen awake"),
+            action: {
+                if antiSleep.awakeOn { antiSleep.deactivate() } else { openPicker() }
+            }
+        )
+    }
+}
+
+/// Closed-lid: keeps running with the lid closed (pmset disablesleep), stops at the battery guard.
+private struct ClosedLidToggle: View {
+    @ObservedObject var antiSleep: AntiSleepManager
+    let openPicker: () -> Void
+
+    var body: some View {
+        if !antiSleep.lidOn && antiSleep.sleepRestoreFailed {
+            // Off, but pmset still blocks sleep: stay highlighted until the restore succeeds.
+            QuickToggle(
+                title: "Retry",
+                icon: "exclamationmark.triangle",
+                color: .orange,
+                isActive: true,
+                help: "Sleep still disabled · click to restore",
+                action: { antiSleep.retryRestoreSleep() }
+            )
+        } else {
+            QuickToggle(
+                title: antiSleep.lidOn ? antiSleep.lidStatusText : "Lid",
+                icon: antiSleep.lidError == nil || antiSleep.lidOn ? "laptopcomputer" : "exclamationmark.triangle",
+                color: .indigo,
+                isActive: antiSleep.lidOn,
+                isWorking: antiSleep.lidWorking,
+                help: help,
+                action: {
+                    if antiSleep.lidOn { antiSleep.deactivateLid() } else { openPicker() }
+                }
+            )
+        }
+    }
+
+    private var help: String {
+        if antiSleep.lidOn {
+            let guardText = antiSleep.lidBatteryGuard > 0 ? " · stops at \(antiSleep.lidBatteryGuard)%" : ""
+            return "Closed-lid on\(guardText) · click to stop"
+        }
+        return antiSleep.lidError ?? "Keep running with the lid closed"
+    }
+}
+
+/// Rest mode, the same switch as the phone's Rest button: agents keep running, Low Power on, display
+/// off. The start waits a moment so the click's own mouse-up cannot wake the display and end it.
+private struct RestToggle: View {
+    @ObservedObject var restMode: RestModeManager
+
+    var body: some View {
+        QuickToggle(
+            title: restMode.isOn ? "Resting" : "Rest",
+            icon: "moon.stars",
+            color: .teal,
+            isActive: restMode.isOn,
+            help: restMode.isOn
+                ? "Rest mode on · click to end"
+                : "Screen off, agents keep running · ends on keyboard or mouse",
+            action: {
+                if restMode.isOn {
+                    restMode.stop(wakeDisplay: true)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        MainActor.assumeIsolated { restMode.start() }
+                    }
+                }
+            }
+        )
+    }
+}
+
+/// Ends Awake and Closed-lid and sleeps the Mac once no session runs (input waits over 5 min count as done).
+private struct SleepWhenDoneToggle: View {
+    @ObservedObject var afterDone: AfterDoneManager
+
+    var body: some View {
+        QuickToggle(
+            title: title,
+            icon: "moon.zzz",
+            color: .purple,
+            isActive: afterDone.sleepArmed,
+            help: afterDone.sleepWaitsForAway
+                ? "Sessions are done · sleeps after 60 s without keyboard or mouse · click to cancel"
+                : afterDone.sleepArmed
+                ? "Sleeps when every session is done · click to cancel"
+                : "Sleep the Mac when every session is done",
+            action: { afterDone.toggleSleep() }
+        )
+    }
+
+    private var title: String {
+        guard afterDone.sleepArmed else { return "Sleep when done" }
+        if afterDone.sleepWaitsForAway { return "Sleep when away" }
+        if let left = afterDone.sleepCountdown { return "Sleep in \(left)s" }
+        return "Sleep · \(afterDone.busyText ?? "waiting")"
+    }
+}
+
+/// Rings here and on the phone (Terax, Bark) once no session runs. Click stops the alarm.
+private struct WakeWhenDoneToggle: View {
+    @ObservedObject var afterDone: AfterDoneManager
+
+    var body: some View {
+        QuickToggle(
+            title: title,
+            icon: afterDone.alarmOn ? "bell.and.waves.left.and.right" : "bell",
+            color: .pink,
+            isActive: afterDone.wakeArmed || afterDone.alarmOn,
+            help: help,
+            action: { afterDone.toggleWake() }
+        )
+    }
+
+    private var title: String {
+        if afterDone.alarmOn { return "Ringing · stop" }
+        guard afterDone.wakeArmed else { return "Wake me when done" }
+        if let left = afterDone.wakeCountdown { return "Ringing in \(left)s" }
+        return "Alarm · \(afterDone.busyText ?? "waiting")"
+    }
+
+    private var help: String {
+        if afterDone.alarmOn { return "Ringing · click to stop" }
+        if afterDone.wakeArmed, !afterDone.wakeSawWork { return "Rings after the next session finishes · click to cancel" }
+        if afterDone.wakeArmed { return "Rings when every session is done · click to cancel" }
+        return "Ring here and on the phone when every session is done"
+    }
+}
+
+/// No idle sleep until every session is done, then normal idle sleep (nothing is forced).
+private struct AgentsAwakeToggle: View {
+    @ObservedObject var afterDone: AfterDoneManager
+
+    var body: some View {
+        QuickToggle(
+            title: afterDone.awakeArmed ? "Till done" : "Awake till done",
+            icon: "hourglass",
+            color: .orange,
+            isActive: afterDone.awakeArmed,
+            help: afterDone.awakeArmed
+                ? "Awake while agents work (\(afterDone.busyText ?? "finishing")) · click to stop"
+                : "Keep the Mac awake until every session is done",
+            action: { afterDone.toggleAwake() }
+        )
+    }
+}
+
+// MARK: Menus (F): grouped tiles
+
 /// One tile for the ways to keep the Mac up. Click: open the menu when idle, or stop the mode that is
 /// shown. Menu: Awake (screen on), Lid closed (pmset disablesleep, battery guard), Rest (screen
 /// off, Low Power, ends on input). Shown priority when several run: Lid, Rest, Awake.
@@ -1212,16 +1490,26 @@ private struct ConverterCard: View {
                 }
             }
         } label: {
-            Text(Self.shortName(currentPreset))
-                .font(.system(size: 10, weight: .medium))
+            // The whole box is the label: a borderless menu answered only on its title text.
+            HStack(spacing: 4) {
+                Text(Self.shortName(currentPreset))
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(theme.accent)
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26, alignment: .leading)
+            .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous).strokeBorder(theme.cardStroke))
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .suppressesFocusRing()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 7)
-        .frame(minHeight: 26, maxHeight: 26)
-        .background(theme.controlFill, in: RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius(7), style: .continuous).strokeBorder(theme.cardStroke))
         .help(currentPreset)
     }
 

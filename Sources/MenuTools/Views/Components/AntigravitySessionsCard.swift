@@ -7,33 +7,42 @@ struct AntigravitySessionsCard: View {
     var stackIndexBase: Int = 0
 
     private enum Item: Identifiable {
-        case live(AntigravitySession)
+        /// `finish`: the chat is still open and its last turn finished unchecked.
+        case live(AntigravitySession, finish: AntigravityFinish?)
         case ended(AntigravityEndedSession)
 
         var id: String {
             switch self {
-            case .live(let session): "live:\(session.id)"
+            case .live(let session, _): "live:\(session.id)"
             case .ended(let item): "ended:\(item.id)"
             }
         }
 
         var project: String {
             switch self {
-            case .live(let session): session.project
+            case .live(let session, _): session.project
             case .ended(let item): item.project
             }
         }
 
         var tone: SessionStatusTone {
             switch self {
-            case .live(let session): .live(needsInput: session.needsInput, isRunning: session.status == "running")
+            case .live(let session, let finish): .antigravity(session, done: finish != nil)
             case .ended(let item): item.seen ? .idle : .ended
+            }
+        }
+
+        /// When an unchecked finish happened, for newest-first order; nil for everything else.
+        var finishedAt: Date? {
+            switch self {
+            case .live(_, let finish): finish?.finishedAt
+            case .ended(let item): item.seen ? nil : item.endedAt
             }
         }
     }
 
     var body: some View {
-        let tally = SessionStatusTally.antigravity(manager.sessions, ended: manager.ended)
+        let tally = SessionStatusTally.antigravity(manager.sessions, ended: manager.ended, finished: manager.finished)
         MacToolsCard(padding: 7) {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 VStack(alignment: .leading, spacing: 4) {
@@ -59,9 +68,19 @@ struct AntigravitySessionsCard: View {
         }
     }
 
-    /// Ended rows newest first, then live conversations.
+    /// Ended rows newest first, then live conversations; unchecked finishes (ended or Done) newest
+    /// first. The list then orders by state and keeps this order inside one.
     private var items: [Item] {
-        manager.ended.sorted { $0.endedAt > $1.endedAt }.map(Item.ended) + manager.sessions.map(Item.live)
+        let rows =
+            manager.ended.sorted { $0.endedAt > $1.endedAt }.map(Item.ended)
+            + manager.sessions.map { Item.live($0, finish: manager.finished[$0.id]) }
+        return rows.enumerated()
+            .sorted { lhs, rhs in
+                let left = lhs.element.finishedAt ?? .distantPast
+                let right = rhs.element.finishedAt ?? .distantPast
+                return left == right ? lhs.offset < rhs.offset : left > right
+            }
+            .map(\.element)
     }
 
     @ViewBuilder
@@ -82,7 +101,7 @@ struct AntigravitySessionsCard: View {
             } onDismiss: {
                 manager.dismiss(ended.id)
             }
-        case .live(let session):
+        case .live(let session, let finish):
             AgentLiveRow(
                 expansionID: "agy:\(session.id)",
                 name: session.name,
@@ -92,7 +111,9 @@ struct AntigravitySessionsCard: View {
                 project: session.project,
                 uptime: session.uptime(now: now),
                 details: SessionDetailFields.antigravity(session),
-                tooltip: session.tooltip
+                tooltip: session.tooltip,
+                done: finish.map { endedAgo($0.finishedAt, now: now) },
+                onCheck: { manager.check(session.id) }
             ) {
                 manager.reveal(session)
             }

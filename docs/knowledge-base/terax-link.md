@@ -28,7 +28,7 @@ Terax's phone access shows MenuTools' agent sessions, system stats and power con
 | `{"method":"action","params":{"name":"sleepWhenDone","on":true}}` | Arm or cancel Sleep when done |
 | `{"method":"action","params":{"name":"wakeWhenDone","on":true}}` | Arm or cancel Wake me when done (off also stops a ringing alarm) |
 | `{"method":"action","params":{"name":"alarm","on":false}}` | Stop the ringing alarm. `on` true is refused: the alarm only starts when sessions finish |
-| `{"method":"action","params":{"name":"paneFocused","pid":4242}}` | The user brought the Terax pane whose shell is `pid` forward: every unchecked Claude Done row whose process runs under that shell is checked. A missing pid or one ≤ 1 is refused (`missing pid`); a pid with nothing under it is answered `ok` and changes nothing |
+| `{"method":"action","params":{"name":"paneSeen","pid":4242}}` | Terax marked the finished turn in the pane whose shell is `pid` as seen: every unchecked Claude or Antigravity Done row whose process runs under that shell is checked, and the report is remembered for 60 s so a finish registered just after it is born checked (see below). A missing pid or one ≤ 1 is refused (`missing pid`); a pid with nothing under it is answered `ok` and checks nothing |
 
 Replies are `{"ok":true,"result":<status>}` (an action returns the fresh status) or `{"ok":false,"error":"..."}`. Unknown methods, actions, durations and missing fields are refused by name. Optional fields are omitted when empty.
 
@@ -38,24 +38,24 @@ Nothing reached through the link may show an admin prompt, because nobody may be
 
 Every snapshot carries `updatedAt` (epoch ms, when MenuTools built it) and `refreshed` (true when it answered a refresh), so the phone can show how fresh the data is.
 
-- `sessions`: Claude, Cursor, Codex and Antigravity rows. `agent`, `name`, `project` (folder name only), `state` (`input`, `running`, `done`, `idle`, `ended`), `detail` (what an input row waits for), `since` (start, or finish for done and ended, epoch ms), `badge` (the row's cost or token badge), `pid` (Claude, Codex and Cursor CLI rows: the agent's process, so Terax can open the terminal it runs in; Terax replaces it before anything reaches the phone). Ordered input, running, done, idle, then up to 6 ended rows from the last 12 hours. No session ids, paths or transcript text.
+- `sessions`: Claude, Cursor, Codex and Antigravity rows. `agent`, `name`, `project` (folder name only), `state` (`input`, `running`, `done`, `idle`, `ended`), `detail` (what an input row waits for), `since` (when the shown state began, epoch ms: for Claude a working row's turn start, an input or idle row's last status change (`statusUpdatedAt`), a done row's finish; other agents' session start, or finish for done and ended), `badge` (the row's cost or token badge), `pid` (Claude, Codex and Cursor CLI rows: the agent's process, so Terax can open the terminal it runs in; Terax replaces it before anything reaches the phone). Ordered input, running, done, idle, then up to 6 ended rows from the last 12 hours. No session ids, paths or transcript text.
 - `stats`: from `SystemStatDetails.snapshot`, which the 2 s history tick updates while the panel is closed. CPU with the last 30 samples, memory, pressure, temperature, GPU, network speeds, load, uptime, startup disk.
 - `battery`: charge, charging, plugged in, time left. Absent on Macs without a battery.
 - `power`: Awake and Closed-lid (`remaining` seconds, absent for no limit), Low Power Mode, Rest mode, VPN and SpoofDPI (read only), whether the helper is installed, and `afterDone`.
 - `power.afterDone`: `sleep` and `wake` (armed switches), `alarm` (ringing now), `alarmSince` (epoch ms), `busy` (what holds the switches up, e.g. `2 running · 1 waiting`; absent when everything is done or nothing is armed).
 
-## Pane focus checks finished sessions
+## Pane seen checks finished sessions
 
-MenuTools keeps a finished session blue ("unchecked") until the user acts on it; opening the panel does not count. Looking at the session's terminal does, and in Terax that is a pane coming forward, which only Terax can see. So Terax reports it with `paneFocused`.
+MenuTools detects agents and finishes on its own, and every finish starts as an unchecked Done row; opening the panel does not check it. Looking at the session's terminal does, and in Terax only Terax knows that. Terax's own agent model decides when a done turn was seen (the user looked at the pane after it finished, or watched it finish) and reports that moment with `paneSeen`.
 
 Terax side (not in this repo):
 
-- Send `paneFocused` with the pane's **shell pid** (the pty child that `pane.reveal` matches against) when a pane becomes the one the user is looking at: its tab is selected, it gets focus inside a split, or the Terax window becomes key with it focused.
-- Only after the pane has stayed focused for 2.5 s (`PANE_FOCUS_DWELL_MS`), so cycling through tabs does not check everything on the way.
+- Send `paneSeen` with the pane's **shell pid** (the pty child that `pane.reveal` matches against) when Terax marks the finished turn in that pane as seen.
 - Fire and forget: one line on `terax.sock`, ignore the reply, never retry. MenuTools not running (no socket) is normal.
-- A `pane.reveal` from MenuTools focuses the pane too. The resulting `paneFocused` is harmless: the row click already checked it.
 
-MenuTools walks each unchecked Claude finish's process up to 16 parents (`ProcessLookup.descends`) and checks it when the shell pid is among them. Cursor, Codex and Antigravity rows are not checked this way: their ended rows have no live process to walk.
+MenuTools walks each unchecked Claude or Antigravity Done row's process (Claude's pid, the chat's `agy` pid) up to 16 parents (`ProcessLookup.descends`) and checks it when the shell pid is among them. Cursor, Codex and Antigravity Ended rows are not checked this way: they have no live process to walk.
+
+Terax often marks the turn seen before MenuTools has registered the finish (Claude needs 3 s of idle plus a 2 s poll). So each of those managers remembers recent reports in memory, newest per shell, for 60 s (`TeraxPaneSeen`, at most 32 shells, pruned on use). A finish about to be registered is born checked (not recorded, no notification) when its process runs under a remembered shell and its run had started by the time of that report: Claude's run start (`runningSince`), or when MenuTools first saw the agy chat running in this run. For Claude the report must also be from no more than 5 s before the idle began (`finishLead`): a report from earlier in the run, a turn Terax saw end while subagents or jobs kept the session going, does not cover the finish that comes later. A run that starts after the report is not covered, so a later turn nobody saw still shows Done. `paneSeen` does not count as phone contact for the alarm.
 
 ## Sleep when done and Wake me when done
 
@@ -64,7 +64,7 @@ Two one-shot switches on the dashboard (`AfterDoneManager`, under the Awake row)
 - **Done** means no session is running and every session that needs input has waited over 5 minutes (`inputPatience`). A Claude process that sits idle after its task counts as done. The done state must hold for 60 s before sleep and 20 s before the alarm (`sleepSettle`, `wakeSettle`), so a short gap between chained commands is not the end. The tiles show the countdown (`Sleep in 42s`) or what is still busy (`Alarm · 2 running`).
 - **Sleep when done** stops Rest mode, Awake and Closed-lid, waits up to 5 s for the helper to restore `pmset disablesleep 0` (`AntiSleepManager.sleepDisabledInEffect`), then runs `pmset sleepnow`. With the lid closed, ending Closed-lid is itself the sleep.
 - **Sleep when done** also waits until the Mac has seen no keyboard or mouse input for 60 s; the tile's countdown shows whichever wait is longer. A Codex process counts as running only while its rollout usage changed, or it started, within the last 5 min (Codex has no idle state, so an open prompt would otherwise block the switches forever). Firing the wake alarm does not restart sleep's clock.
-- **Wake me when done** posts an "All sessions done" notification and rings: on the Mac, Glass every 1.6 s (not while Rest mode keeps the Mac silent); on the phone, Terax sees `afterDone.alarm` true in the status and plays its own repeating sound until it sends `alarm` off. The alarm stops on a tile click, the panel opening, keyboard or mouse input at the Mac, the phone's stop, or after 3 minutes (`alarmLimit`).
+- **Wake me when done** posts an "All sessions done" notification and rings: on the Mac, the Alarm sound from Settings (a system sound every 1.6 s or a looped music file, optionally louder every 5 s). In Rest mode the Mac stays silent only while a phone is listening (a status request or action other than `paneSeen` in the last 20 s); with no phone, the alarm ends Rest mode and the Mac rings; on the phone, Terax sees `afterDone.alarm` true in the status and plays its own repeating sound until it sends `alarm` off. The alarm stops on a tile click, the panel opening, keyboard or mouse input at the Mac, the phone's stop, or after 3 minutes (`alarmLimit`).
 - The alarm also rings the iPhone through Bark when a key is set (Settings → Remote → Phone Alarm): `GET {server}/{key}/{title}/{body}?level=critical&volume=8&call=1&group=MenuTools`. A critical alert sounds through Silent and Focus; `call=1` repeats the ringtone for about 30 s. Bark answers 200 on success, 400 for an unknown key.
 - With both armed, the alarm fires first and sleep waits until the alarm has stopped: a sleeping Mac could not answer the phone's stop request, so the phone would ring on.
 - Cost: the manager subscribes to `sessionMenuMarksChanged` and runs a 1 s timer only while a switch is armed; nothing runs otherwise.
@@ -93,7 +93,7 @@ Typing from the phone reaches terminals, not the HID system, so remote use never
 
 ## Diagnose
 
-`--terax-link-diagnose` runs the link on a temporary socket with preview state and checks status, `paneFocused` (with and without a pid), every refusal, the size limit, the socket mode and the second-instance check. It performs no action, so power settings never change. Exit code 0 when everything passed.
+`--terax-link-diagnose` runs the link on a temporary socket with preview state and checks status, `paneSeen` (with and without a pid; `paneFocused` is now an unknown action), the pure `paneSeen` rules (parsing, phone contact, pane membership on a fake process tree, born checked for a run started before the report but not after it, a report older than 60 s or for another shell ignored, pruning and the 32-shell bound, which agy Done marks a scan keeps), every refusal, the size limit, the socket mode and the second-instance check. It performs no action, so power settings never change. Exit code 0 when everything passed.
 
 ## Session click opens the Terax pane
 

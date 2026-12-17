@@ -107,10 +107,10 @@ struct DashboardSessionsSection: View {
     }
 
     private var tally: SessionStatusTally {
-        SessionStatusTally.claude(claude.sessions, finished: claude.finished)
+        SessionStatusTally.claude(claude.sessions, finished: claude.finished, settling: claude.settling)
             + .cursor(cursor.sessions, ended: cursor.ended)
             + .codex(live: codex.sessions.count, ended: codex.ended)
-            + .antigravity(antigravity.sessions, ended: antigravity.ended)
+            + .antigravity(antigravity.sessions, ended: antigravity.ended, finished: antigravity.finished)
     }
 
     /// One light per waiting or running session, and one per unchecked finish. Idle and checked
